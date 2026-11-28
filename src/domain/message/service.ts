@@ -116,6 +116,43 @@ export class MessageService {
     }
   }
 
+  /**
+   * Embed the quote preview in timeline/send responses so clients render a reply
+   * without a per-bubble `GET .../reply-target` (the presign is signed locally).
+   */
+  private async attachReplyPreview(
+    replyTarget: ReplyTargetResponse,
+    target: ReplyTargetMessage,
+  ): Promise<void> {
+    if (target.deletedAt || !target.attachments?.length) return;
+    const firstAtt = target.attachments[0];
+    let previewUrl: string | undefined;
+    if (this.storage && (firstAtt.kind === "IMAGE" || firstAtt.kind === "VIDEO")) {
+      try {
+        const res = await this.storage.presignGet({
+          objectKey: firstAtt.objectKey,
+          fileName: firstAtt.fileName,
+          disposition: "inline",
+          mimeType: firstAtt.mimeType,
+          expiresInSecs: ATTACHMENT_URL_TTL_SECS,
+        });
+        previewUrl = res.downloadUrl;
+      } catch {
+        previewUrl = undefined;
+      }
+    }
+    replyTarget.previewAttachment = {
+      id: firstAtt.id,
+      kind: firstAtt.kind,
+      fileName: firstAtt.fileName,
+      mimeType: firstAtt.mimeType,
+      width: firstAtt.width,
+      height: firstAtt.height,
+      durationMs: firstAtt.durationMs,
+      ...(previewUrl ? { previewUrl } : {}),
+    };
+  }
+
   private inferContentCategory(message: ReplyTargetMessage): ReplyContentCategory {
     if (message.kind === "STORY_REPLY" || message.kind === "STORY_REACTION") {
       return "STORY";
@@ -313,6 +350,7 @@ export class MessageService {
         const replyTarget = this.replyTarget(replyTargetMsg);
         const [replySender] = await this.messageRepo.findSenderProfiles([replyTargetMsg.senderId]);
         if (replySender) replyTarget.sender = replySender;
+        await this.attachReplyPreview(replyTarget, replyTargetMsg);
         response.replyTarget = replyTarget;
       } else response.replyTarget = null;
     }
@@ -445,6 +483,7 @@ export class MessageService {
             const replyTarget = this.replyTarget(target);
             const sender = targetSendersById.get(target.senderId);
             if (sender) replyTarget.sender = sender;
+            await this.attachReplyPreview(replyTarget, target);
             item.replyTarget = replyTarget;
           } else item.replyTarget = null;
         }
@@ -476,35 +515,7 @@ export class MessageService {
     const replyTarget = this.replyTarget(target);
     const [replySender] = await this.messageRepo.findSenderProfiles([target.senderId]);
     if (replySender) replyTarget.sender = replySender;
-
-    if (!target.deletedAt && target.attachments && target.attachments.length > 0) {
-      const firstAtt = target.attachments[0];
-      let previewUrl: string | undefined;
-      if (this.storage && (firstAtt.kind === "IMAGE" || firstAtt.kind === "VIDEO")) {
-        try {
-          const res = await this.storage.presignGet({
-            objectKey: firstAtt.objectKey,
-            fileName: firstAtt.fileName,
-            disposition: "inline",
-            mimeType: firstAtt.mimeType,
-            expiresInSecs: ATTACHMENT_URL_TTL_SECS,
-          });
-          previewUrl = res.downloadUrl;
-        } catch {
-          previewUrl = undefined;
-        }
-      }
-      replyTarget.previewAttachment = {
-        id: firstAtt.id,
-        kind: firstAtt.kind,
-        fileName: firstAtt.fileName,
-        mimeType: firstAtt.mimeType,
-        width: firstAtt.width,
-        height: firstAtt.height,
-        durationMs: firstAtt.durationMs,
-        ...(previewUrl ? { previewUrl } : {}),
-      };
-    }
+    await this.attachReplyPreview(replyTarget, target);
 
     await this.resolveStoryPreviews([replyTarget], userId);
     return replyTarget;

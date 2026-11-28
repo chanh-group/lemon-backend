@@ -464,6 +464,62 @@ describe("MessageService", () => {
         storyPreview: null,
       });
     });
+    it("embeds the presigned quote preview so clients do not refetch it", async () => {
+      const storageMock = {
+        presignGet: vi.fn().mockResolvedValue({ downloadUrl: "https://r2.test/inline.jpg" }),
+      };
+      const serviceWithStorage = new MessageService(
+        {
+          findTimeline: findTimelineMock,
+          findReplyTargets: findReplyTargetsMock,
+          findSenderProfiles: findSenderProfilesMock,
+        } as any,
+        { findById: findConversationByIdMock } as any,
+        {} as any,
+        {} as any,
+        mockStoryRepo,
+        storageMock as any,
+      );
+      const reply = { ...mockMessage, id: "reply", replyToId: msgId };
+      findTimelineMock.mockResolvedValue({ items: [reply], hasMore: false });
+      findReplyTargetsMock.mockResolvedValue([
+        {
+          id: msgId,
+          senderId: userB,
+          kind: "IMAGE",
+          body: null,
+          deletedAt: null,
+          storyPreview: null,
+          attachments: [
+            {
+              id: "att-1",
+              messageId: msgId,
+              kind: "IMAGE",
+              objectKey: "key-1",
+              fileName: "pic.jpg",
+              mimeType: "image/jpeg",
+              width: 800,
+              height: 600,
+              durationMs: null,
+            },
+          ],
+        },
+      ]);
+      findSenderProfilesMock.mockResolvedValue([
+        { id: userB, username: "bob", fullName: "Bob", avatarUrl: null },
+      ]);
+
+      const result = await serviceWithStorage.getTimeline(userA, convId);
+
+      expect(result.items[0].replyTarget?.contentCategory).toBe("ATTACHMENT");
+      expect(result.items[0].replyTarget?.previewAttachment).toMatchObject({
+        id: "att-1",
+        kind: "IMAGE",
+        fileName: "pic.jpg",
+        previewUrl: "https://r2.test/inline.jpg",
+      });
+    });
+
     it("throws NOT_PARTICIPANT if requester is not a member", async () => {
       findConversationByIdMock.mockResolvedValueOnce(null);
       await expect(service.getTimeline(outsider, convId)).rejects.toThrow(
