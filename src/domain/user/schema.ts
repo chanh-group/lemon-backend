@@ -9,7 +9,7 @@ import {
   timestamp,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { citext, created, updated, uuidV7 } from "../../utils/database.js";
+import { avatarUrlColumn, citext, created, updated, uuidV7 } from "../../utils/database.js";
 import {
   FULL_NAME_MAX_LENGTH,
   FULL_NAME_MIN_LENGTH,
@@ -29,7 +29,7 @@ export const users = pgTable(
     googleId: text("google_id"),
     username: text("username").notNull(),
     fullName: text("full_name").notNull(),
-    avatarUrl: text("avatar_url"),
+    avatarUrl: avatarUrlColumn("avatar_url"),
     bio: text("bio"),
     phone: text("phone"),
     emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true, mode: "date" }),

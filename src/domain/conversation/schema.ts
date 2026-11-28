@@ -14,7 +14,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
-import { created, updated, uuidV7 } from "../../utils/database.js";
+import { avatarUrlColumn, created, updated, uuidV7 } from "../../utils/database.js";
 import { messages } from "../message/schema.js";
 import { users } from "../user/schema.js";
 
@@ -33,7 +33,7 @@ export const conversations = pgTable(
     kind: conversationKindEnum("kind").notNull().default("DIRECT"),
     directKey: text("direct_key"),
     title: text("title"),
-    avatarUrl: text("avatar_url"),
+    avatarUrl: avatarUrlColumn("avatar_url"),
     creatorId: uuid("creator_id").references(() => users.id, { onDelete: "set null" }),
     createRequestId: uuid("create_request_id"),
     createRequestHash: text("create_request_hash"),

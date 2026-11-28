@@ -30,6 +30,34 @@ function publicApiOrigin(): string | null {
   }
 }
 
+/** Path part of a stored avatar reference. `data:` URLs are returned untouched. */
+function avatarPath(value: string): string | null {
+  if (value.startsWith("/")) return value;
+  try {
+    return new URL(value).pathname;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Value persisted in the DB: origin-free, so changing the API domain never invalidates stored rows.
+ */
+export function storedAvatarRef(value: string): string {
+  return value.startsWith("data:") ? value : (avatarPath(value) ?? value);
+}
+
+/**
+ * Absolute URL for API responses, rebuilt from the current API origin on every read.
+ */
+export function publicAvatarUrl(value: string): string {
+  if (value.startsWith("data:")) return value;
+  const origin = publicApiOrigin();
+  const path = avatarPath(value);
+  if (!origin || !path) return value;
+  return `${origin}${path}`;
+}
+
 export function avatarUrlForObjectKey(userId: string, objectKey: string): string {
   const prefix = `avatars/${userId}/`;
   const fileName = objectKey.startsWith(prefix) ? objectKey.slice(prefix.length) : "";
@@ -41,17 +69,11 @@ export function avatarUrlForObjectKey(userId: string, objectKey: string): string
 }
 
 export function avatarObjectKeyFromUrl(url: string, userId: string): string | null {
-  const origin = publicApiOrigin();
-  if (!origin) return null;
   try {
-    const parsed = new URL(url);
+    // Relative paths and legacy absolute URLs (any origin) both resolve by path.
+    const parsed = new URL(url, "http://avatar.invalid");
     const prefix = `/api/files/avatars/${encodeURIComponent(userId)}/`;
-    if (
-      parsed.origin !== origin ||
-      !parsed.pathname.startsWith(prefix) ||
-      parsed.search ||
-      parsed.hash
-    ) {
+    if (!parsed.pathname.startsWith(prefix) || parsed.search || parsed.hash) {
       return null;
     }
     const fileName = decodeURIComponent(parsed.pathname.slice(prefix.length));
@@ -73,17 +95,11 @@ export function groupAvatarUrlForObjectKey(groupId: string, objectKey: string): 
 }
 
 export function groupAvatarObjectKeyFromUrl(url: string, groupId: string): string | null {
-  const origin = publicApiOrigin();
-  if (!origin) return null;
   try {
-    const parsed = new URL(url);
+    // Relative paths and legacy absolute URLs (any origin) both resolve by path.
+    const parsed = new URL(url, "http://avatar.invalid");
     const prefix = `/api/files/group-avatars/${encodeURIComponent(groupId)}/`;
-    if (
-      parsed.origin !== origin ||
-      !parsed.pathname.startsWith(prefix) ||
-      parsed.search ||
-      parsed.hash
-    ) {
+    if (!parsed.pathname.startsWith(prefix) || parsed.search || parsed.hash) {
       return null;
     }
     const fileName = decodeURIComponent(parsed.pathname.slice(prefix.length));

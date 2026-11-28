@@ -133,21 +133,18 @@ export class UserService {
         validateDataAvatar(avatarUrl);
       } else {
         const objectKey = avatarObjectKeyFromUrl(avatarUrl, id);
-        if (objectKey) {
-          if (!this.storage) throw new BusinessError("OBJECT_NOT_UPLOADED");
-          if (!objectKey.startsWith(`avatars/${id}/`))
-            throw new BusinessError("INVALID_OBJECT_KEY");
-          const object = await this.storage.headObject(objectKey);
-          if (!object) throw new BusinessError("OBJECT_NOT_UPLOADED");
-          if (object.contentLength > USER_AVATAR_MAX_BYTES) {
-            throw new BusinessError("FILE_TOO_LARGE", { maxMb: String(USER_AVATAR_MAX_MB) });
-          }
-          if (
-            object.contentLength < 1 ||
-            !(USER_AVATAR_ALLOWED_MIME as readonly string[]).includes(object.contentType)
-          ) {
-            throw new BusinessError("FILE_TYPE_NOT_ALLOWED");
-          }
+        if (!objectKey) throw new BusinessError("INVALID_OBJECT_KEY");
+        if (!this.storage) throw new BusinessError("OBJECT_NOT_UPLOADED");
+        const object = await this.storage.headObject(objectKey);
+        if (!object) throw new BusinessError("OBJECT_NOT_UPLOADED");
+        if (object.contentLength > USER_AVATAR_MAX_BYTES) {
+          throw new BusinessError("FILE_TOO_LARGE", { maxMb: String(USER_AVATAR_MAX_MB) });
+        }
+        if (
+          object.contentLength < 1 ||
+          !(USER_AVATAR_ALLOWED_MIME as readonly string[]).includes(object.contentType)
+        ) {
+          throw new BusinessError("FILE_TYPE_NOT_ALLOWED");
         }
       }
     }
