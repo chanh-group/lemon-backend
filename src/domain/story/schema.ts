@@ -154,27 +154,6 @@ export const storyAudiences = pgTable(
   ],
 );
 
-/**
- * Legacy table: story muting was removed from the API and feed, but rows are
- * kept so existing user data is not destroyed. Do not add new readers/writers.
- */
-export const storyMutes = pgTable(
-  "story_mutes",
-  {
-    userId: uuid("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    authorId: uuid("author_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    createdAt: created("created_at"),
-  },
-  (table) => [
-    primaryKey({ columns: [table.userId, table.authorId] }),
-    index("story_mutes_user_idx").on(table.userId),
-  ],
-);
-
 export type Story = typeof stories.$inferSelect;
 export type NewStory = typeof stories.$inferInsert;
 export type StoryView = typeof storyViews.$inferSelect;
@@ -185,5 +164,3 @@ export type UserStorySettings = typeof userStorySettings.$inferSelect;
 export type NewUserStorySettings = typeof userStorySettings.$inferInsert;
 export type StoryAudience = typeof storyAudiences.$inferSelect;
 export type NewStoryAudience = typeof storyAudiences.$inferInsert;
-export type StoryMute = typeof storyMutes.$inferSelect;
-export type NewStoryMute = typeof storyMutes.$inferInsert;

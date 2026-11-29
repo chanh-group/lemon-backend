@@ -48,12 +48,6 @@ describe("Drizzle Table Constraints and Schema Metadata Verification", () => {
       expect(cols.storyId.notNull).toBe(true);
       expect(cols.userId.notNull).toBe(true);
     });
-
-    it("story_mutes should have composite PK columns", () => {
-      const cols = getTableColumns(schema.storyMutes);
-      expect(cols.userId.notNull).toBe(true);
-      expect(cols.authorId.notNull).toBe(true);
-    });
   });
 
   describe("Calls Table Generated Column", () => {

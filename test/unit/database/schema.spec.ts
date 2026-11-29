@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import * as schema from "../../../src/configs/schema.js";
 
 describe("Database Schema Exports", () => {
-  it("should export all 14 domain tables", () => {
+  it("should export all 13 domain tables", () => {
     expect(schema.users).toBeDefined();
     expect(schema.friendships).toBeDefined();
     expect(schema.conversations).toBeDefined();
@@ -17,7 +17,6 @@ describe("Database Schema Exports", () => {
     expect(schema.storyReactions).toBeDefined();
     expect(schema.userStorySettings).toBeDefined();
     expect(schema.storyAudiences).toBeDefined();
-    expect(schema.storyMutes).toBeDefined();
     expect(schema.notes).toBeDefined();
   });
 
