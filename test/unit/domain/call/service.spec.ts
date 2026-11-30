@@ -44,6 +44,7 @@ describe("CallService", () => {
   let emitCallCancelledMock: Mock;
   let emitCallMissedMock: Mock;
   let emitCallEndedMock: Mock;
+  let emitCallHistoryUpdatedMock: Mock;
   let emitCallUserDisconnectedMock: Mock;
   let emitCallUserReconnectedMock: Mock;
 
@@ -154,6 +155,7 @@ describe("CallService", () => {
     emitCallCancelledMock = vi.fn();
     emitCallMissedMock = vi.fn();
     emitCallEndedMock = vi.fn();
+    emitCallHistoryUpdatedMock = vi.fn();
     emitCallUserDisconnectedMock = vi.fn();
     emitCallUserReconnectedMock = vi.fn();
 
@@ -166,6 +168,7 @@ describe("CallService", () => {
       emitCallCancelled: emitCallCancelledMock,
       emitCallMissed: emitCallMissedMock,
       emitCallEnded: emitCallEndedMock,
+      emitCallHistoryUpdated: emitCallHistoryUpdatedMock,
       emitCallUserDisconnected: emitCallUserDisconnectedMock,
       emitCallUserReconnected: emitCallUserReconnectedMock,
     } as unknown as RealtimeService;
@@ -516,9 +519,10 @@ describe("CallService", () => {
     });
 
     it("successfully ends call from caller or callee, emitting call:ended", async () => {
-      updateStatusMock.mockResolvedValueOnce({
+      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce({
         ...mockCall,
         status: "COMPLETED",
+        answeredAt: new Date(),
         endedAt: new Date(),
         endReason: "NORMAL",
         durationSecs: 42,
@@ -542,11 +546,39 @@ describe("CallService", () => {
       );
       expect(leaveCallMock).toHaveBeenCalledWith([callerId, calleeId], callId);
       expect(result.status).toBe("COMPLETED");
+      expect(emitCallHistoryUpdatedMock).toHaveBeenCalledWith(callId, callerId, calleeId);
+    });
+
+    it("records a caller hangup before answer as CANCELLED", async () => {
+      updateStatusMock.mockResolvedValueOnce({
+        ...mockCall,
+        status: "CANCELLED",
+        endedAt: new Date(),
+        endReason: "CANCELLED",
+      });
+      const result = await service.endCall(callerId, callId);
+      expect(result.status).toBe("CANCELLED");
+      expect(updateStatusMock).toHaveBeenCalledWith(
+        callId,
+        ["INITIATED", "RINGING"],
+        expect.objectContaining({ status: "CANCELLED" }),
+      );
+    });
+
+    it("records a callee hangup before answer as REJECTED", async () => {
+      updateStatusMock.mockResolvedValueOnce({
+        ...mockCall,
+        status: "REJECTED",
+        endedAt: new Date(),
+        endReason: "USER_DECLINED",
+      });
+      const result = await service.endCall(calleeId, callId);
+      expect(result.status).toBe("REJECTED");
     });
 
     it("returns snapshot without side-effects when call is already in terminal state", async () => {
       // updateStatus returns null — call already COMPLETED/REJECTED/etc
-      updateStatusMock.mockResolvedValueOnce(null);
+      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
 
       const result = await service.endCall(callerId, callId);
 
@@ -708,7 +740,10 @@ describe("CallService", () => {
         endedAt: new Date(),
         endReason: "DISCONNECTED_TIMEOUT",
       };
-      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce(completedCall);
+      updateStatusMock
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(completedCall);
       const deleteLiveKitRoomMock = vi
         .spyOn(service, "deleteLiveKitRoom")
         .mockResolvedValue(undefined);
@@ -723,7 +758,7 @@ describe("CallService", () => {
       );
       expect(updateStatusMock).toHaveBeenCalledWith(
         callId,
-        ["INITIATED", "RINGING", "ACCEPTED"],
+        ["ACCEPTED"],
         expect.objectContaining({ status: "COMPLETED", endReason: "DISCONNECTED_TIMEOUT" }),
       );
       expect(emitCallCancelledMock).not.toHaveBeenCalled();

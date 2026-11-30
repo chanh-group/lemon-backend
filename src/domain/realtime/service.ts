@@ -386,6 +386,19 @@ export class RealtimeService {
     }
   }
 
+  /** Signal both participants to refetch their authoritative call history. */
+  emitCallHistoryUpdated(callId: string, callerId: string, calleeId: string): void {
+    if (!this.gateway?.server) return;
+    try {
+      this.gateway.server
+        .to(userRoom(callerId))
+        .to(userRoom(calleeId))
+        .emit("call:history-updated", { callId });
+    } catch (err) {
+      logger.warn(`Failed to emit call:history-updated for call ${callId}: ${String(err)}`);
+    }
+  }
+
   /**
    * Emit call accepted event to call room and participant rooms.
    */

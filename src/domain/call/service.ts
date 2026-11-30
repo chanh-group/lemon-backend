@@ -65,6 +65,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       if (staleCalls.length > 0) {
         this.logger.log(`Cleaned up ${staleCalls.length} stale call(s)`);
         for (const call of staleCalls) {
+          this.realtimeService.emitCallHistoryUpdated(call.id, call.callerId, call.calleeId);
           if (call.status === "COMPLETED" && call.endReason === "MAX_DURATION") {
             this.realtimeService.emitCallEnded(call.id, call.callerId, call.calleeId, {
               callId: call.id,
@@ -286,6 +287,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       },
       media: dto.media,
     });
+    this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId);
 
     return toCallResponse(call);
   }
@@ -342,6 +344,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       answeredAt,
       livekit: livekitCaller,
     });
+    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
 
     return {
       ...toCallResponse(updated),
@@ -384,6 +387,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       rejectedBy: calleeId,
       reason,
     });
+    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -420,6 +424,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       callId,
       cancelledBy: callerId,
     });
+    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -435,15 +440,27 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
     }
 
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING", "ACCEPTED"], {
-      status: "COMPLETED",
-      endedAt: new Date(),
-      endReason: reason ?? "NORMAL",
+    // A pre-answer hangup must not be recorded as a completed conversation.
+    // Compare-and-set each phase separately so an accept racing this request
+    // cannot be overwritten with a pre-answer outcome.
+    const earlyStatus = userId === call.callerId ? "CANCELLED" : "REJECTED";
+    const endedAt = new Date();
+    const early = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
+      status: earlyStatus,
+      endedAt,
+      endReason: reason ?? (earlyStatus === "CANCELLED" ? "CANCELLED" : "USER_DECLINED"),
     });
+    const updated =
+      early ??
+      (await this.callRepo.updateStatus(callId, ["ACCEPTED"], {
+        status: "COMPLETED",
+        endedAt,
+        endReason: reason ?? "NORMAL",
+      }));
 
     // Call is already in a terminal state — return snapshot without re-emitting events
     if (!updated) {
-      return toCallResponse(call);
+      return toCallResponse((await this.callRepo.findById(callId)) ?? call);
     }
 
     this.clearCallTimers(callId);
@@ -456,9 +473,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
       callId,
       endedBy: userId,
-      reason: reason ?? "NORMAL",
+      reason:
+        reason ??
+        (early ? (earlyStatus === "CANCELLED" ? "CANCELLED" : "USER_DECLINED") : "NORMAL"),
       durationSecs: updated.durationSecs ?? 0,
     });
+    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -467,6 +487,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
   /** Shared teardown after a terminal call status is written. */
   private async finalizeCall(callId: string, callerId: string, calleeId: string): Promise<void> {
+    this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId);
     const ringTimer = this.ringingTimers.get(callId);
     if (ringTimer) {
       clearTimeout(ringTimer);
