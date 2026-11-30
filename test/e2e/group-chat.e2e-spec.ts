@@ -54,6 +54,11 @@ describe("Group conversations with PostgreSQL and Redis", () => {
       putObject: async ({ objectKey, body, mimeType }) => {
         objects.set(objectKey, { body: Buffer.from(body), contentType: mimeType });
       },
+      copyObject: async ({ sourceKey, destinationKey }) => {
+        const source = objects.get(sourceKey);
+        if (!source) throw new Error("source object not found");
+        objects.set(destinationKey, { ...source, body: Buffer.from(source.body) });
+      },
       deleteObjects: async (keys) => {
         for (const key of keys) objects.delete(key);
         return { deleted: keys, failed: [] };

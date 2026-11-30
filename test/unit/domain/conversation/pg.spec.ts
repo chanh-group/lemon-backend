@@ -755,10 +755,11 @@ describe("ConversationPgRepository.countUnread", () => {
     expect(where.sql).toContain('"messages"."sender_id" <>');
     expect(where.sql).toContain('"conversation_participants"."last_read_message_id" is null');
     expect(where.sql).toContain('"messages"."created_at" >=');
-    expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
-    expect(where.sql).toContain("SELECT m.created_at FROM messages m");
+    expect(where.sql).toContain(
+      'ROW(date_trunc(\'milliseconds\', "messages"."created_at"), "messages"."id") > ROW(',
+    );
     expect(where.sql).toContain('"history_boundary_message_id" IS NULL');
-    expect(where.sql).toContain('m.id = "conversation_participants"."last_read_message_id"');
+    expect(where.sql).toContain('"conversation_participants"."last_read_message_created_at"');
     expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
   });
 
@@ -802,7 +803,9 @@ describe("ConversationPgRepository.countUnreadByConversationIds", () => {
     const where = render(whereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"messages"."conversation_id" in');
     expect(where.sql).toContain('"messages"."created_at" >=');
-    expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
+    expect(where.sql).toContain(
+      'ROW(date_trunc(\'milliseconds\', "messages"."created_at"), "messages"."id") > ROW(',
+    );
     expect(where.sql).toContain("NOT EXISTS (SELECT 1 FROM message_hidden_for_users h");
     expect(where.sql).toContain('"messages"."kind" <>');
     expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
@@ -1159,7 +1162,10 @@ describe("ConversationPgRepository.addGroupMembers", () => {
 
   function mockHappyQueries(
     txSelect: ReturnType<typeof makeTxSelect>,
-    options: { latestMsg?: { id: string } | null; active?: { userId: string }[] } = {},
+    options: {
+      latestMsg?: { id: string; createdAt: Date } | null;
+      active?: { userId: string }[];
+    } = {},
   ) {
     txSelect.limitMock
       .mockResolvedValueOnce([
@@ -1178,7 +1184,9 @@ describe("ConversationPgRepository.addGroupMembers", () => {
       .mockResolvedValueOnce(options.active ?? [{ userId: userAId }, { userId: userBId }])
       .mockResolvedValueOnce([{ id: userCId, isActive: true }])
       .mockResolvedValueOnce(
-        options.latestMsg === undefined ? [{ id: msgId }] : [options.latestMsg].filter(Boolean),
+        options.latestMsg === undefined
+          ? [{ id: msgId, createdAt: lastAt }]
+          : [options.latestMsg].filter(Boolean),
       );
   }
 
@@ -1230,6 +1238,7 @@ describe("ConversationPgRepository.addGroupMembers", () => {
         userId: userCId,
         role: "MEMBER",
         historyBoundaryMessageId: msgId,
+        historyBoundaryCreatedAt: lastAt,
         historyBoundaryWasEmpty: false,
         joinGeneration: 1n,
       },
@@ -1277,6 +1286,7 @@ describe("ConversationPgRepository.addGroupMembers", () => {
         userId: userCId,
         role: "MEMBER",
         historyBoundaryMessageId: null,
+        historyBoundaryCreatedAt: null,
         historyBoundaryWasEmpty: true,
         joinGeneration: 1n,
       },
@@ -1812,6 +1822,8 @@ describe("ConversationPgRepository.canAccessMessage", () => {
     const selectMock = vi
       .fn()
       .mockReturnValueOnce({ from: outerFromMock })
+      .mockReturnValueOnce({ from: subFromMock })
+      .mockReturnValueOnce({ from: outerFromMock })
       .mockReturnValueOnce({ from: subFromMock });
     const db = { select: selectMock } as unknown as DrizzleDb;
     return { db, selectMock, outerWhereMock, subWhereMock, innerJoinMock, limitMock };
@@ -1866,7 +1878,9 @@ describe("ConversationPgRepository.getMessageRecipientUserIds", () => {
     const selectMock = vi
       .fn()
       .mockReturnValueOnce({ from: subFromMock })
-      .mockReturnValueOnce({ from: outerFromMock });
+      .mockReturnValueOnce({ from: outerFromMock })
+      .mockReturnValueOnce({ from: outerFromMock })
+      .mockReturnValueOnce({ from: subFromMock });
     const db = { select: selectMock } as unknown as DrizzleDb;
     return { db, selectMock, whereMock, subWhereMock, innerJoinMock };
   }
@@ -2292,21 +2306,19 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
         {
           lastReadMessageId: null,
           historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: null,
           historyBoundaryWasEmpty: false,
           joinedAt: t0,
         },
       ])
-      .mockResolvedValueOnce([{ id: msgId, createdAt: t3 }])
-      .mockResolvedValueOnce([]);
+      .mockResolvedValueOnce([{ id: msgId, createdAt: t3 }]);
     const repo = new ConversationPgRepository(db);
 
     await expect(repo.updateLastRead(convRow.id, userAId, msgId)).rejects.toMatchObject({
       code: "BAD_REQUEST",
     });
     expect(updateMock).not.toHaveBeenCalled();
-    const boundaryWhere = render(txSelect.whereMock.mock.calls[3][0]);
-    expect(boundaryWhere.sql).toContain('"messages"."conversation_id" =');
-    expect(boundaryWhere.params).toEqual([boundaryId, convRow.id]);
+    expect(txSelect.whereMock).toHaveBeenCalledTimes(3);
   });
 
   it("rejects when the message is not newer than the history boundary", async () => {
@@ -2316,12 +2328,12 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
         {
           lastReadMessageId: null,
           historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: t2,
           historyBoundaryWasEmpty: false,
           joinedAt: t0,
         },
       ])
-      .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000041", createdAt: t1 }])
-      .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000042", createdAt: t1 }]);
+      .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000041", createdAt: t1 }]);
     const repo = new ConversationPgRepository(db);
 
     await expect(repo.updateLastRead(convRow.id, userAId, msgId)).rejects.toMatchObject({
@@ -2356,13 +2368,13 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
       .mockResolvedValueOnce([
         {
           lastReadMessageId: lastReadId,
+          lastReadMessageCreatedAt: t2,
           historyBoundaryMessageId: null,
           historyBoundaryWasEmpty: true,
           joinedAt: t0,
         },
       ])
-      .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000041", createdAt: t1 }])
-      .mockResolvedValueOnce([{ id: lastReadId, createdAt: t2 }]);
+      .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000041", createdAt: t1 }]);
     const repo = new ConversationPgRepository(db);
 
     await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toBeUndefined();
@@ -2375,14 +2387,14 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
       .mockResolvedValueOnce([
         {
           lastReadMessageId: lastReadId,
+          lastReadMessageCreatedAt: t2,
           historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: t1,
           historyBoundaryWasEmpty: false,
           joinedAt: t0,
         },
       ])
-      .mockResolvedValueOnce([{ id: msgId, createdAt: t3 }])
-      .mockResolvedValueOnce([{ id: boundaryId, createdAt: t1 }])
-      .mockResolvedValueOnce([{ id: lastReadId, createdAt: t2 }]);
+      .mockResolvedValueOnce([{ id: msgId, createdAt: t3 }]);
     const repo = new ConversationPgRepository(db);
 
     await repo.updateLastRead(convRow.id, userAId, msgId);
@@ -2390,6 +2402,7 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     expect(updateMock).toHaveBeenCalledWith(conversationParticipants);
     expect(setMock).toHaveBeenCalledWith({
       lastReadMessageId: msgId,
+      lastReadMessageCreatedAt: t3,
       lastReadAt: expect.anything(),
     });
     const values = setMock.mock.calls[0][0] as { lastReadAt: SQL };
@@ -2409,8 +2422,7 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     expect(hiddenSubquery.sql).toContain('"message_hidden_for_users"."user_id" =');
     expect(hiddenSubquery.params).toEqual([userAId]);
 
-    const lastReadWhere = render(txSelect.whereMock.mock.calls[4][0]);
-    expect(lastReadWhere.params).toEqual([lastReadId, convRow.id]);
+    expect(txSelect.whereMock).toHaveBeenCalledTimes(3);
   });
 });
 

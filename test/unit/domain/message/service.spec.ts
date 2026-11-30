@@ -792,12 +792,14 @@ describe("MessageService", () => {
       );
     });
 
-    it("throws MESSAGE_REVOKED if already deleted", async () => {
+    it("returns the tombstone idempotently if already deleted", async () => {
       findByIdMock.mockResolvedValue({ ...mockMessage, deletedAt: new Date() });
 
-      await expect(service.revokeMessage(userA, msgId)).rejects.toThrow(
-        expect.objectContaining({ code: "MESSAGE_REVOKED" }),
-      );
+      await expect(service.revokeMessage(userA, msgId)).resolves.toMatchObject({
+        id: msgId,
+        body: null,
+      });
+      expect(softDeleteMock).not.toHaveBeenCalled();
     });
 
     it("throws FORBIDDEN if someone else tries to revoke", async () => {
