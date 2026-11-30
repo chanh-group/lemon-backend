@@ -1,0 +1,2 @@
+CREATE TYPE "public"."message_cleanup_purpose" AS ENUM('ORPHAN', 'REVOKE');--> statement-breakpoint
+ALTER TABLE "message_cleanup_jobs" ADD COLUMN "purpose" "message_cleanup_purpose" DEFAULT 'ORPHAN' NOT NULL;

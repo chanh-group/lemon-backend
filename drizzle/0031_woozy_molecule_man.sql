@@ -1,0 +1,1 @@
+ALTER TABLE "message_cleanup_jobs" ADD COLUMN "lease_until" timestamp with time zone;

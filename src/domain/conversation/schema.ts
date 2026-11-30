@@ -1,6 +1,5 @@
 import { sql } from "drizzle-orm";
 import {
-  type AnyPgColumn,
   bigint,
   boolean,
   check,
@@ -15,7 +14,6 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import { avatarUrlColumn, created, updated, uuidV7 } from "../../utils/database.js";
-import { messages } from "../message/schema.js";
 import { users } from "../user/schema.js";
 
 export const conversationKindEnum = pgEnum("conversation_kind", ["DIRECT", "GROUP"]);
@@ -37,9 +35,7 @@ export const conversations = pgTable(
     creatorId: uuid("creator_id").references(() => users.id, { onDelete: "set null" }),
     createRequestId: uuid("create_request_id"),
     createRequestHash: text("create_request_hash"),
-    lastMessageId: uuid("last_message_id").references((): AnyPgColumn => messages.id, {
-      onDelete: "set null",
-    }),
+    lastMessageId: uuid("last_message_id"),
     lastMessageAt: timestamp("last_message_at", { withTimezone: true, mode: "date" }),
     lastMessagePreview: text("last_message_preview"),
     unreadRevision: bigint("unread_revision", { mode: "bigint" })
@@ -80,14 +76,18 @@ export const conversationParticipants = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     role: participantRoleEnum("role").notNull().default("MEMBER"),
     lastReadMessageId: uuid("last_read_message_id"),
+    lastReadMessageCreatedAt: timestamp("last_read_message_created_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
     lastReadAt: timestamp("last_read_at", { withTimezone: true, mode: "date" }),
     mutedUntil: timestamp("muted_until", { withTimezone: true, mode: "date" }),
     joinedAt: timestamp("joined_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
     leftAt: timestamp("left_at", { withTimezone: true, mode: "date" }),
-    historyBoundaryMessageId: uuid("history_boundary_message_id").references(() => messages.id, {
-      // A deleted boundary must fail the operation instead of silently
-      // turning a late member into a full-history viewer.
-      onDelete: "restrict",
+    historyBoundaryMessageId: uuid("history_boundary_message_id"),
+    historyBoundaryCreatedAt: timestamp("history_boundary_created_at", {
+      withTimezone: true,
+      mode: "date",
     }),
     historyBoundaryWasEmpty: boolean("history_boundary_was_empty").notNull().default(false),
     joinGeneration: bigint("join_generation", { mode: "bigint" })
