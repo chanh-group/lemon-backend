@@ -85,7 +85,7 @@ export function resolveStorageConfig(env: StorageEnv): StorageConfig {
   };
 }
 
-async function createS3Storage(
+export async function createS3Storage(
   config: Extract<StorageConfig, { mode: "s3" }>,
 ): Promise<S3StorageService> {
   // Dynamic imports keep both the service module and the AWS SDK out of the
