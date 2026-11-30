@@ -1345,6 +1345,7 @@ export class ConversationPgRepository implements ConversationRepository {
         and(
           eq(messages.conversationId, conversationId),
           isNull(messages.deletedAt),
+          ne(messages.kind, "CALL"),
           ne(messages.senderId, userId),
           sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
           messageVisibleToParticipant(
@@ -1392,6 +1393,7 @@ export class ConversationPgRepository implements ConversationRepository {
         and(
           inArray(messages.conversationId, conversationIds),
           isNull(messages.deletedAt),
+          ne(messages.kind, "CALL"),
           ne(messages.senderId, userId),
           sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
           messageVisibleToParticipant(

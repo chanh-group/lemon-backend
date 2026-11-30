@@ -66,6 +66,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         this.logger.log(`Cleaned up ${staleCalls.length} stale call(s)`);
         for (const call of staleCalls) {
           this.realtimeService.emitCallHistoryUpdated(call.id, call.callerId, call.calleeId);
+          this.realtimeService.emitCallTimelineUpdated(
+            call.conversationId,
+            call.id,
+            call.callerId,
+            call.calleeId,
+          );
           if (call.status === "COMPLETED" && call.endReason === "MAX_DURATION") {
             this.realtimeService.emitCallEnded(call.id, call.callerId, call.calleeId, {
               callId: call.id,
@@ -388,6 +394,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       reason,
     });
     this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
+    this.realtimeService.emitCallTimelineUpdated(
+      updated.conversationId,
+      callId,
+      updated.callerId,
+      updated.calleeId,
+    );
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -425,6 +437,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       cancelledBy: callerId,
     });
     this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
+    this.realtimeService.emitCallTimelineUpdated(
+      updated.conversationId,
+      callId,
+      updated.callerId,
+      updated.calleeId,
+    );
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -479,6 +497,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       durationSecs: updated.durationSecs ?? 0,
     });
     this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
+    this.realtimeService.emitCallTimelineUpdated(
+      updated.conversationId,
+      callId,
+      updated.callerId,
+      updated.calleeId,
+    );
     this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
     await this.deleteLiveKitRoom(callId);
 
@@ -486,8 +510,14 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   }
 
   /** Shared teardown after a terminal call status is written. */
-  private async finalizeCall(callId: string, callerId: string, calleeId: string): Promise<void> {
+  private async finalizeCall(
+    callId: string,
+    conversationId: string,
+    callerId: string,
+    calleeId: string,
+  ): Promise<void> {
     this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId);
+    this.realtimeService.emitCallTimelineUpdated(conversationId, callId, callerId, calleeId);
     const ringTimer = this.ringingTimers.get(callId);
     if (ringTimer) {
       clearTimeout(ringTimer);
@@ -525,7 +555,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       reason: "MISSED_TIMEOUT",
     });
 
-    await this.finalizeCall(callId, updated.callerId, updated.calleeId);
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
   }
 
   async handleUserDisconnect(userId: string): Promise<void> {
@@ -618,7 +648,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       callId,
       cancelledBy: callerId,
     });
-    await this.finalizeCall(callId, updated.callerId, updated.calleeId);
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
   }
 
   /**
@@ -648,7 +678,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       durationSecs: 0,
     });
 
-    await this.finalizeCall(callId, updated.callerId, updated.calleeId);
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
   }
 
   async handleUserReconnect(userId: string): Promise<void> {
@@ -689,6 +719,8 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     if (call.callerId !== userId && call.calleeId !== userId) {
       throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
     }
+    if (await this.callRepo.isHiddenForUser(callId, userId))
+      throw new BusinessError("CALL_NOT_FOUND");
     return toCallResponse(call);
   }
 
@@ -708,6 +740,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       }
       const page = await this.callRepo.findCallsByConversation(
         options.conversationId,
+        userId,
         limit,
         options.cursor,
       );

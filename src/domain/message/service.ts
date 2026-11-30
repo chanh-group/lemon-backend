@@ -293,6 +293,7 @@ export class MessageService {
         throw new BusinessError("BAD_REQUEST");
       }
       if (reply.deletedAt) throw new BusinessError("MESSAGE_REVOKED");
+      if (reply.kind === "CALL") throw new BusinessError("BAD_REQUEST");
     }
 
     let bucket = CHAT_DEFAULT_BUCKET;
@@ -589,6 +590,8 @@ export class MessageService {
       throw new BusinessError("MESSAGE_REVOKED");
     }
 
+    if (msg.kind === "CALL") throw new BusinessError("BAD_REQUEST");
+
     if (msg.senderId !== userId) {
       throw new BusinessError("FORBIDDEN");
     }
@@ -624,7 +627,8 @@ export class MessageService {
     emoji: string,
   ): Promise<{ messageId: string; reactions: MessageReactionSummary[] }> {
     const message = await this.messageRepo.findById(messageId, false);
-    if (!message || message.deletedAt) throw new BusinessError("MESSAGE_NOT_FOUND");
+    if (!message || message.deletedAt || message.kind === "CALL")
+      throw new BusinessError("MESSAGE_NOT_FOUND");
     const partnerId = await this.assertDirectConversationAllowed(message.conversationId, userId);
     if (!(await this.convRepo.canAccessMessage(message.conversationId, userId, message.id)))
       throw new BusinessError("MESSAGE_NOT_FOUND");

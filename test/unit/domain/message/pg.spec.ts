@@ -165,6 +165,7 @@ const existingRow: Message = {
   conversationId,
   senderId,
   kind: "TEXT",
+  callId: null,
   body: "Hello from the first attempt",
   replyToId: null,
   storyId: null,
@@ -1322,7 +1323,7 @@ describe("MessagePgRepository.updateBody", () => {
     expect(updateMock).toHaveBeenCalledWith(messages);
     const scoped = render(updateWhereMock.mock.calls[0][0]);
     expect(scoped.sql).toContain('"messages"."deleted_at" is null');
-    expect(scoped.params).toEqual([messageId, senderId]);
+    expect(scoped.params).toEqual([messageId, senderId, "CALL"]);
   });
 
   it("edits the body and refreshes the preview of the conversation's last message", async () => {

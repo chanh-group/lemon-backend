@@ -1,0 +1,201 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { eq, inArray } from "drizzle-orm";
+import { Pool } from "pg";
+import { v7 as uuidv7 } from "uuid";
+import * as schema from "../../src/configs/schema.js";
+import type { DrizzleDb } from "../../src/configs/database.js";
+import { calls } from "../../src/domain/call/schema.js";
+import { CallPgRepository } from "../../src/domain/call/pg.js";
+import { backfillCallEvents } from "../../src/domain/call/backfill.js";
+import { ConversationPgRepository } from "../../src/domain/conversation/pg.js";
+import { conversations, conversationParticipants } from "../../src/domain/conversation/schema.js";
+import { MessagePgRepository } from "../../src/domain/message/pg.js";
+import { toMessageResponse } from "../../src/domain/message/dto/mapper.js";
+import { messages } from "../../src/domain/message/schema.js";
+import { users } from "../../src/domain/user/schema.js";
+
+const testUrl = process.env["CALL_EVENTS_E2E_DATABASE_URL"];
+const localTestDatabase = testUrl
+  ? (() => {
+      const url = new URL(testUrl);
+      return ["127.0.0.1", "localhost"].includes(url.hostname) && /test/i.test(url.pathname);
+    })()
+  : false;
+
+describe.skipIf(!localTestDatabase)("call timeline events on isolated PostgreSQL", () => {
+  let pool: Pool;
+  let db: DrizzleDb;
+  let callRepo: CallPgRepository;
+  let messageRepo: MessagePgRepository;
+  let conversationRepo: ConversationPgRepository;
+  const callerId = uuidv7();
+  const calleeId = uuidv7();
+  const conversationId = uuidv7();
+  const olderMessageId = uuidv7();
+  const callId = uuidv7();
+  const joinedAt = new Date(Date.now() - 120_000);
+  const oldMessageAt = new Date(Date.now() - 60_000);
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: testUrl });
+    db = drizzle(pool, { schema });
+    callRepo = new CallPgRepository(db);
+    messageRepo = new MessagePgRepository(db);
+    conversationRepo = new ConversationPgRepository(db);
+
+    await db.insert(users).values([
+      {
+        id: callerId,
+        email: `${callerId}@example.test`,
+        username: `c_${callerId.slice(-12)}`,
+        fullName: "Caller",
+      },
+      {
+        id: calleeId,
+        email: `${calleeId}@example.test`,
+        username: `c_${calleeId.slice(-12)}`,
+        fullName: "Callee",
+      },
+    ]);
+    await db.insert(conversations).values({
+      id: conversationId,
+      kind: "DIRECT",
+      directKey: [callerId, calleeId].sort().join(":"),
+    });
+    await db.insert(conversationParticipants).values([
+      { conversationId, userId: callerId, joinedAt },
+      { conversationId, userId: calleeId, joinedAt },
+    ]);
+    await db.insert(messages).values({
+      id: olderMessageId,
+      conversationId,
+      senderId: callerId,
+      kind: "TEXT",
+      body: "Older message",
+      createdAt: oldMessageAt,
+    });
+    await db
+      .update(conversations)
+      .set({
+        lastMessageId: olderMessageId,
+        lastMessageAt: oldMessageAt,
+        lastMessagePreview: "Older message",
+      })
+      .where(eq(conversations.id, conversationId));
+    await db.insert(calls).values({
+      id: callId,
+      conversationId,
+      callerId,
+      calleeId,
+      media: "VIDEO",
+      status: "RINGING",
+    });
+  });
+
+  afterAll(async () => {
+    if (db) {
+      await db.delete(conversations).where(eq(conversations.id, conversationId));
+      await db.delete(users).where(inArray(users.id, [callerId, calleeId]));
+    }
+    if (pool) await pool.end();
+  });
+
+  it("persists exactly one marker after concurrent terminal updates without moving inbox or unread", async () => {
+    const endedAt = new Date();
+    const result = await Promise.all([
+      callRepo.updateStatus(callId, ["RINGING"], {
+        status: "COMPLETED",
+        answeredAt: endedAt,
+        endedAt,
+      }),
+      callRepo.updateStatus(callId, ["RINGING"], {
+        status: "COMPLETED",
+        answeredAt: endedAt,
+        endedAt,
+      }),
+    ]);
+    expect(result.filter(Boolean)).toHaveLength(1);
+
+    const markers = await db.select().from(messages).where(eq(messages.callId, callId));
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({ kind: "CALL", body: null, conversationId });
+    const [conversation] = await db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.id, conversationId));
+    expect(conversation).toMatchObject({
+      lastMessageId: olderMessageId,
+      lastMessagePreview: "Older message",
+    });
+    expect(await conversationRepo.countUnread(conversationId, calleeId)).toBe(1);
+
+    const timeline = await messageRepo.findTimeline(conversationId, calleeId);
+    const marker = timeline.items.find((item) => item.callId === callId);
+    expect(marker?.call).toMatchObject({ id: callId, media: "VIDEO", status: "COMPLETED" });
+    expect(toMessageResponse(marker!)).toMatchObject({ kind: "CALL", callId });
+    expect(JSON.stringify(toMessageResponse(marker!))).not.toContain("token");
+  });
+
+  it("hides the card and its call history only for the participant who deleted it", async () => {
+    const [marker] = await db.select().from(messages).where(eq(messages.callId, callId));
+    await messageRepo.hideForUser(marker!.id, callerId);
+    expect(await callRepo.isHiddenForUser(callId, callerId)).toBe(true);
+    expect((await callRepo.findCallsByUser(callerId, 10)).items).toHaveLength(0);
+    expect((await callRepo.findCallsByUser(calleeId, 10)).items).toHaveLength(1);
+    expect(
+      (await messageRepo.findTimeline(conversationId, callerId)).items.some(
+        (item) => item.callId === callId,
+      ),
+    ).toBe(false);
+    expect(
+      (await messageRepo.findTimeline(conversationId, calleeId)).items.some(
+        (item) => item.callId === callId,
+      ),
+    ).toBe(true);
+    expect(await conversationRepo.countUnread(conversationId, calleeId)).toBe(1);
+  });
+
+  it("backfills a legacy terminal call once without moving the inbox or adding unread", async () => {
+    const legacyCallId = uuidv7();
+    const endedAt = new Date();
+    await db.insert(calls).values({
+      id: legacyCallId,
+      conversationId,
+      callerId,
+      calleeId,
+      media: "VOICE",
+      status: "MISSED",
+      endedAt,
+    });
+
+    expect(await backfillCallEvents(db, { dryRun: true, batchSize: 1 })).toMatchObject({
+      examined: 1,
+      inserted: 0,
+    });
+    expect(await db.select().from(messages).where(eq(messages.callId, legacyCallId))).toHaveLength(
+      0,
+    );
+    expect(await backfillCallEvents(db, { batchSize: 1 })).toMatchObject({
+      examined: 1,
+      inserted: 1,
+    });
+    expect(await backfillCallEvents(db, { batchSize: 1 })).toMatchObject({
+      examined: 0,
+      inserted: 0,
+    });
+    const markers = await db.select().from(messages).where(eq(messages.callId, legacyCallId));
+    expect(markers).toHaveLength(1);
+    expect(markers[0]?.createdAt).toEqual(endedAt);
+    const [conversation] = await db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.id, conversationId));
+    expect(conversation).toMatchObject({
+      lastMessageId: olderMessageId,
+      lastMessageAt: oldMessageAt,
+      lastMessagePreview: "Older message",
+    });
+    expect(await conversationRepo.countUnread(conversationId, calleeId)).toBe(1);
+  });
+});

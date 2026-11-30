@@ -5,6 +5,7 @@ import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../../utils/errors/pg.js";
 import { conversations, conversationParticipants } from "../conversation/schema.js";
+import { calls } from "../call/schema.js";
 import { users } from "../user/schema.js";
 import { friendships } from "../friend/schema.js";
 import { DEFAULT_MESSAGE_PAGE_SIZE, MAX_MESSAGE_PAGE_SIZE } from "../pagination.constants.js";
@@ -377,7 +378,8 @@ export class MessagePgRepository implements MessageRepository {
 
     const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
     if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
-    const [attachmentRows, reactionRows] = await Promise.all([
+    const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
+    const [attachmentRows, reactionRows, callRows] = await Promise.all([
       this.db
         .select({
           id: messageAttachments.id,
@@ -401,6 +403,7 @@ export class MessagePgRepository implements MessageRepository {
         })
         .from(messageReactions)
         .where(inArray(messageReactions.messageId, messageIds)),
+      callIds.length > 0 ? this.db.select().from(calls).where(inArray(calls.id, callIds)) : [],
     ]);
 
     const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
@@ -417,10 +420,12 @@ export class MessagePgRepository implements MessageRepository {
       reactionsByMessageId.set(r.messageId, list);
     }
 
+    const callsById = new Map(callRows.map((call) => [call.id, call]));
     const itemsWithAttachments = items.map((m) => ({
       ...m,
       attachments: attachmentsByMessageId.get(m.id) ?? [],
       reactions: reactionsByMessageId.get(m.id) ?? [],
+      call: m.callId ? callsById.get(m.callId) : undefined,
     }));
 
     return {
@@ -600,11 +605,12 @@ export class MessagePgRepository implements MessageRepository {
     const [msg] = await this.db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
     if (!msg) return null;
     if (!includeDetails) return msg;
-    const [attachments, reactions] = await Promise.all([
+    const [attachments, reactions, call] = await Promise.all([
       this.db.select().from(messageAttachments).where(eq(messageAttachments.messageId, messageId)),
       this.db.select().from(messageReactions).where(eq(messageReactions.messageId, messageId)),
+      msg.callId ? this.db.select().from(calls).where(eq(calls.id, msg.callId)).limit(1) : [],
     ]);
-    return { ...msg, attachments, reactions };
+    return { ...msg, attachments, reactions, call: call[0] };
   }
 
   async resolveWriteMiss(
@@ -692,6 +698,7 @@ export class MessagePgRepository implements MessageRepository {
           and(
             eq(messages.id, messageId),
             eq(messages.senderId, senderId),
+            ne(messages.kind, "CALL"),
             isNull(messages.deletedAt),
           ),
         )
@@ -789,13 +796,15 @@ export class MessagePgRepository implements MessageRepository {
           id: messages.id,
           conversationId: messages.conversationId,
           deletedAt: messages.deletedAt,
+          kind: messages.kind,
         })
         .from(messages)
         .where(eq(messages.id, messageId))
         .for("update")
         .limit(1);
 
-      if (!msg || msg.deletedAt) throw new BusinessError("MESSAGE_NOT_FOUND");
+      if (!msg || msg.deletedAt || msg.kind === "CALL")
+        throw new BusinessError("MESSAGE_NOT_FOUND");
 
       const [participant] = await tx
         .select({ userId: conversationParticipants.userId })

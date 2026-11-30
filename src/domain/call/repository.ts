@@ -29,6 +29,7 @@ export interface CallRepository {
   ): Promise<CallWithUsers | null>;
   findCallsByConversation(
     conversationId: string,
+    userId: string,
     limit: number,
     cursor?: string,
   ): Promise<CursorPage<CallWithUsers>>;
@@ -38,6 +39,7 @@ export interface CallRepository {
     cursor?: string,
   ): Promise<CursorPage<CallWithUsers>>;
   cleanupStaleCalls(thresholdDate?: Date): Promise<Array<CallWithUsers>>;
+  isHiddenForUser(callId: string, userId: string): Promise<boolean>;
 }
 
 export const CALL_REPOSITORY = Symbol("CALL_REPOSITORY");

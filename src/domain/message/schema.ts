@@ -17,6 +17,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { created, uuidV7 } from "../../utils/database.js";
 import { conversations } from "../conversation/schema.js";
+import { calls } from "../call/schema.js";
 import type { StoryPreview } from "../story/types.js";
 import { stories } from "../story/schema.js";
 import { users } from "../user/schema.js";
@@ -31,6 +32,7 @@ export const messageKindEnum = pgEnum("message_kind", [
   "SYSTEM",
   "STORY_REPLY",
   "STORY_REACTION",
+  "CALL",
 ]);
 export type MessageKind = (typeof messageKindEnum.enumValues)[number];
 
@@ -54,6 +56,7 @@ export const messages = pgTable(
     storyId: uuid("story_id").references(() => stories.id, {
       onDelete: "set null",
     }),
+    callId: uuid("call_id").references(() => calls.id, { onDelete: "cascade" }),
     storyPreview: jsonb("story_preview").$type<StoryPreview>(),
     clientMsgId: text("client_msg_id"),
     isForwarded: boolean("is_forwarded").notNull().default(false),
@@ -64,8 +67,13 @@ export const messages = pgTable(
   (table) => [
     check(
       "messages_content_chk",
-      sql`${table.body} IS NOT NULL OR ${table.kind} IN ('IMAGE', 'VIDEO', 'AUDIO', 'FILE')`,
+      sql`${table.body} IS NOT NULL OR ${table.kind}::text IN ('IMAGE', 'VIDEO', 'AUDIO', 'FILE', 'CALL')`,
     ),
+    check(
+      "messages_call_ref_chk",
+      sql`(${table.kind}::text = 'CALL') = (${table.callId} IS NOT NULL)`,
+    ),
+    check("messages_call_body_chk", sql`${table.kind}::text <> 'CALL' OR ${table.body} IS NULL`),
     check(
       "messages_body_len_chk",
       sql`${table.body} IS NULL OR char_length(${table.body}) <= ${sql.raw(String(MESSAGE_MAX_BODY_LENGTH))}`,
@@ -73,6 +81,9 @@ export const messages = pgTable(
     uniqueIndex("messages_client_msg_uq")
       .on(table.conversationId, table.senderId, table.clientMsgId)
       .where(sql`${table.clientMsgId} IS NOT NULL`),
+    uniqueIndex("messages_call_id_uq")
+      .on(table.callId)
+      .where(sql`${table.callId} IS NOT NULL`),
     index("messages_timeline_idx").on(
       table.conversationId,
       table.createdAt.desc(),

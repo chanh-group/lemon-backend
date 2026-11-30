@@ -4,6 +4,7 @@ import { and, desc, eq, gte, gt, inArray, lte, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { users } from "../user/schema.js";
+import { messageHiddenForUsers, messages } from "../message/schema.js";
 import { toCursorPage, type CursorPage } from "../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
@@ -17,6 +18,14 @@ import type { CallWithUsers } from "./types.js";
 
 const callerAlias = alias(users, "call_caller");
 const calleeAlias = alias(users, "call_callee");
+type DbTx = Parameters<Parameters<DrizzleDb["transaction"]>[0]>[0];
+const TERMINAL_STATUSES: ReadonlyArray<Call["status"]> = [
+  "REJECTED",
+  "MISSED",
+  "CANCELLED",
+  "COMPLETED",
+  "FAILED",
+];
 
 function mapRow(row: {
   call: Call;
@@ -33,6 +42,40 @@ function mapRow(row: {
 @Injectable()
 export class CallPgRepository implements CallRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
+
+  private async insertCallEvents(tx: DbTx, terminalCalls: Call[]): Promise<void> {
+    if (terminalCalls.length === 0) return;
+    await tx
+      .insert(messages)
+      .values(
+        terminalCalls.map((call) => ({
+          conversationId: call.conversationId,
+          senderId: call.callerId,
+          kind: "CALL" as const,
+          callId: call.id,
+          createdAt: call.endedAt ?? call.startedAt,
+        })),
+      )
+      .onConflictDoNothing();
+  }
+
+  private notHiddenForUser(userId: string) {
+    return sql`NOT EXISTS (
+      SELECT 1 FROM messages call_marker
+      JOIN message_hidden_for_users hidden ON hidden.message_id = call_marker.id
+      WHERE call_marker.call_id = ${calls.id} AND hidden.user_id = ${userId}::uuid
+    )`;
+  }
+
+  async isHiddenForUser(callId: string, userId: string): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: messageHiddenForUsers.messageId })
+      .from(messages)
+      .innerJoin(messageHiddenForUsers, eq(messageHiddenForUsers.messageId, messages.id))
+      .where(and(eq(messages.callId, callId), eq(messageHiddenForUsers.userId, userId)))
+      .limit(1);
+    return Boolean(row);
+  }
 
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {
     const [inserted] = await this.db
@@ -138,16 +181,20 @@ export class CallPgRepository implements CallRepository {
     expectedStatuses: Array<Call["status"]>,
     updates: UpdateCallStatusInput,
   ): Promise<CallWithUsers | null> {
-    const [updated] = await this.db
-      .update(calls)
-      .set({
-        status: updates.status,
-        ...(updates.answeredAt !== undefined && { answeredAt: updates.answeredAt }),
-        ...(updates.endedAt !== undefined && { endedAt: updates.endedAt }),
-        ...(updates.endReason !== undefined && { endReason: updates.endReason }),
-      })
-      .where(and(eq(calls.id, callId), inArray(calls.status, expectedStatuses)))
-      .returning();
+    const updated = await this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(calls)
+        .set({
+          status: updates.status,
+          ...(updates.answeredAt !== undefined && { answeredAt: updates.answeredAt }),
+          ...(updates.endedAt !== undefined && { endedAt: updates.endedAt }),
+          ...(updates.endReason !== undefined && { endReason: updates.endReason }),
+        })
+        .where(and(eq(calls.id, callId), inArray(calls.status, expectedStatuses)))
+        .returning();
+      if (row && TERMINAL_STATUSES.includes(row.status)) await this.insertCallEvents(tx, [row]);
+      return row;
+    });
 
     if (!updated) {
       return null;
@@ -158,11 +205,12 @@ export class CallPgRepository implements CallRepository {
 
   async findCallsByConversation(
     conversationId: string,
+    userId: string,
     limit = DEFAULT_CALL_PAGE_SIZE,
     cursor?: string,
   ): Promise<CursorPage<CallWithUsers>> {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_CALL_PAGE_SIZE);
-    const conditions = [eq(calls.conversationId, conversationId)];
+    const conditions = [eq(calls.conversationId, conversationId), this.notHiddenForUser(userId)];
 
     if (cursor) {
       const cursorStartedAt = sql`(SELECT c.started_at FROM calls c WHERE c.id = ${cursor})`;
@@ -207,7 +255,10 @@ export class CallPgRepository implements CallRepository {
     cursor?: string,
   ): Promise<CursorPage<CallWithUsers>> {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_CALL_PAGE_SIZE);
-    const conditions = [or(eq(calls.callerId, userId), eq(calls.calleeId, userId))!];
+    const conditions = [
+      or(eq(calls.callerId, userId), eq(calls.calleeId, userId))!,
+      this.notHiddenForUser(userId),
+    ];
 
     if (cursor) {
       const cursorStartedAt = sql`(SELECT c.started_at FROM calls c WHERE c.id = ${cursor})`;
@@ -252,28 +303,32 @@ export class CallPgRepository implements CallRepository {
     const activeThreshold = new Date(Date.now() - CALL_ACTIVE_LOCK_TTL_SECONDS * 1000);
     const acceptedAt = sql`coalesce(${calls.answeredAt}, ${calls.startedAt})`;
 
-    const staleRingingRows = await this.db
-      .update(calls)
-      .set({
-        status: "MISSED",
-        endedAt: new Date(),
-        endReason: "MISSED_TIMEOUT",
-      })
-      .where(
-        and(inArray(calls.status, ["INITIATED", "RINGING"]), lt(calls.startedAt, thresholdDate)),
-      )
-      .returning();
+    return this.db.transaction(async (tx) => {
+      const staleRingingRows = await tx
+        .update(calls)
+        .set({
+          status: "MISSED",
+          endedAt: new Date(),
+          endReason: "MISSED_TIMEOUT",
+        })
+        .where(
+          and(inArray(calls.status, ["INITIATED", "RINGING"]), lt(calls.startedAt, thresholdDate)),
+        )
+        .returning();
 
-    const staleAcceptedRows = await this.db
-      .update(calls)
-      .set({
-        status: "COMPLETED",
-        endedAt: sql`${acceptedAt} + (${CALL_ACTIVE_LOCK_TTL_SECONDS} * interval '1 second')`,
-        endReason: "MAX_DURATION",
-      })
-      .where(and(eq(calls.status, "ACCEPTED"), lte(acceptedAt, activeThreshold)))
-      .returning();
+      const staleAcceptedRows = await tx
+        .update(calls)
+        .set({
+          status: "COMPLETED",
+          endedAt: sql`${acceptedAt} + (${CALL_ACTIVE_LOCK_TTL_SECONDS} * interval '1 second')`,
+          endReason: "MAX_DURATION",
+        })
+        .where(and(eq(calls.status, "ACCEPTED"), lte(acceptedAt, activeThreshold)))
+        .returning();
 
-    return [...staleRingingRows, ...staleAcceptedRows].map((c) => ({ ...c }));
+      const terminalCalls = [...staleRingingRows, ...staleAcceptedRows];
+      await this.insertCallEvents(tx, terminalCalls);
+      return terminalCalls.map((call) => ({ ...call }));
+    });
   }
 }

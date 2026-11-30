@@ -73,7 +73,7 @@ describe("Drizzle Table Constraints and Schema Metadata Verification", () => {
       expect(schema.participantRoleEnum.enumValues).toEqual(["MEMBER", "ADMIN"]);
     });
 
-    it("messageKindEnum should contain all 8 message types", () => {
+    it("messageKindEnum should contain all 9 message types", () => {
       expect(schema.messageKindEnum.enumValues).toEqual([
         "TEXT",
         "IMAGE",
@@ -83,6 +83,7 @@ describe("Drizzle Table Constraints and Schema Metadata Verification", () => {
         "SYSTEM",
         "STORY_REPLY",
         "STORY_REACTION",
+        "CALL",
       ]);
     });
 

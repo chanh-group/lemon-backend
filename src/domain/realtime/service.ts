@@ -399,6 +399,24 @@ export class RealtimeService {
     }
   }
 
+  /** A terminal call has a persisted timeline marker; refetch after commit. */
+  emitCallTimelineUpdated(
+    conversationId: string,
+    callId: string,
+    callerId: string,
+    calleeId: string,
+  ): void {
+    if (!this.gateway?.server) return;
+    try {
+      this.gateway.server
+        .to(userRoom(callerId))
+        .to(userRoom(calleeId))
+        .emit("call:timeline-updated", { conversationId, callId });
+    } catch (err) {
+      logger.warn(`Failed to emit call:timeline-updated for call ${callId}: ${String(err)}`);
+    }
+  }
+
   /**
    * Emit call accepted event to call room and participant rooms.
    */

@@ -1,10 +1,12 @@
 import type { StoryPreview } from "../story/types.js";
 import type { Message, MessageAttachment, MessageKind, MessageReaction } from "./schema.js";
+import type { Call } from "../call/schema.js";
 import type { MessageReactionSummary } from "./dto/response.js";
 
 export type MessageWithAttachments = Message & {
   attachments?: MessageAttachment[];
   reactions?: MessageReaction[];
+  call?: MessageResponseSource["call"];
 };
 
 /** Attachment columns consumed by the response mapper (no bucket/checksum/createdAt). */
@@ -51,6 +53,19 @@ export type ReplyTargetMessage = Pick<
 export type MessageResponseSource = Message & {
   attachments?: AttachmentResponseSource[];
   reactions?: ReactionResponseSource[];
+  call?: Pick<
+    Call,
+    | "id"
+    | "callerId"
+    | "calleeId"
+    | "media"
+    | "status"
+    | "startedAt"
+    | "answeredAt"
+    | "endedAt"
+    | "endReason"
+    | "durationSecs"
+  >;
 };
 
 export interface AttachmentInsertData {
@@ -87,7 +102,7 @@ export interface MessageRepository {
     conversationId: string;
     senderId: string;
     body?: string | null;
-    kind?: MessageKind;
+    kind?: Exclude<MessageKind, "CALL">;
     clientMsgId?: string | null;
     replyToId?: string | null;
     requiredFriendship?: { userAId: string; userBId: string };

@@ -751,6 +751,7 @@ describe("ConversationPgRepository.countUnread", () => {
     const where = render(chain.whereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"messages"."conversation_id" =');
     expect(where.sql).toContain('"messages"."deleted_at" is null');
+    expect(where.sql).toContain('"messages"."kind" <>');
     expect(where.sql).toContain('"messages"."sender_id" <>');
     expect(where.sql).toContain('"conversation_participants"."last_read_message_id" is null');
     expect(where.sql).toContain('"messages"."created_at" >=');
@@ -758,7 +759,7 @@ describe("ConversationPgRepository.countUnread", () => {
     expect(where.sql).toContain("SELECT m.created_at FROM messages m");
     expect(where.sql).toContain('"history_boundary_message_id" IS NULL');
     expect(where.sql).toContain('m.id = "conversation_participants"."last_read_message_id"');
-    expect(where.params).toEqual([convRow.id, userAId, userAId]);
+    expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
   });
 
   it("returns 0 when the aggregate row reports zero", async () => {
@@ -803,7 +804,8 @@ describe("ConversationPgRepository.countUnreadByConversationIds", () => {
     expect(where.sql).toContain('"messages"."created_at" >=');
     expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
     expect(where.sql).toContain("NOT EXISTS (SELECT 1 FROM message_hidden_for_users h");
-    expect(where.params).toEqual([convRow.id, userAId, userAId]);
+    expect(where.sql).toContain('"messages"."kind" <>');
+    expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
   });
 
   it("returns an empty map without querying when given no conversation ids", async () => {
