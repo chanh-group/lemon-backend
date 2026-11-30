@@ -239,12 +239,19 @@ export class StoryService {
   }
 
   async getStoryById(userId: string, storyId: string): Promise<StoryItemResponse> {
-    const story = await this.storyRepo.findActiveById(storyId);
-    if (!story) {
-      throw new BusinessError("STORY_NOT_FOUND");
+    let story = await this.storyRepo.findActiveById(storyId);
+    if (story) {
+      await this.assertCanViewStory(story, userId, "STORY_VIEW_FORBIDDEN");
+    } else {
+      // Story đã lưu trữ (mục "Lưu trữ" của chính chủ): chỉ chủ sở hữu mở lại được,
+      // khớp logic getMediaUrl. Người xem archive vẫn cần endpoint này để lấy lại
+      // reaction/view mới nhất cho trình xem.
+      const own = await this.storyRepo.findById(storyId);
+      if (!own || !own.archivedAt || own.userId !== userId) {
+        throw new BusinessError("STORY_NOT_FOUND");
+      }
+      story = own;
     }
-
-    await this.assertCanViewStory(story, userId, "STORY_VIEW_FORBIDDEN");
 
     const [viewedIds, userReactionsMap, reactionsCountMap] = await Promise.all([
       this.storyRepo.findViewedStoryIds(userId, [storyId]),

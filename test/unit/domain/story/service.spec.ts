@@ -422,6 +422,35 @@ describe("StoryService", () => {
     });
   });
 
+  describe("story detail access", () => {
+    it("returns an archived story to its owner", async () => {
+      findActiveByIdMock.mockResolvedValue(null);
+      findByIdMock.mockResolvedValue({ ...mockStory, archivedAt: new Date() });
+
+      await expect(service.getStoryById("user-owner-1", mockStory.id)).resolves.toMatchObject({
+        id: mockStory.id,
+      });
+    });
+
+    it("keeps an archived story hidden from other viewers", async () => {
+      findActiveByIdMock.mockResolvedValue(null);
+      findByIdMock.mockResolvedValue({ ...mockStory, archivedAt: new Date() });
+
+      await expect(service.getStoryById("friend-1", mockStory.id)).rejects.toMatchObject({
+        code: "STORY_NOT_FOUND",
+      });
+    });
+
+    it("keeps an expired, unarchived story hidden from its owner", async () => {
+      findActiveByIdMock.mockResolvedValue(null);
+      findByIdMock.mockResolvedValue({ ...mockStory, archivedAt: null });
+
+      await expect(service.getStoryById("user-owner-1", mockStory.id)).rejects.toMatchObject({
+        code: "STORY_NOT_FOUND",
+      });
+    });
+  });
+
   describe("createStory", () => {
     it("creates an image story and invalidates cache for friends", async () => {
       const dto: CreateStoryDto = {
