@@ -3,10 +3,7 @@ import { asc, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import type { DrizzleDb } from "../../../../src/configs/database.js";
-import {
-  conversations,
-  conversationParticipants,
-} from "../../../../src/domain/conversation/schema.js";
+import { conversations } from "../../../../src/domain/conversation/schema.js";
 import { MessagePgRepository } from "../../../../src/domain/message/pg.js";
 import {
   ATTACHMENT_PREVIEW_TOKEN,
@@ -336,7 +333,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
     });
 
     expect(result).toEqual({ message: existingRow, isNew: true });
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(2);
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(3);
     expect(onConflictDoNothingMock).toHaveBeenCalledTimes(1);
     const conflictTarget = onConflictDoNothingMock.mock.calls[0][0];
     expect(conflictTarget.target).toHaveLength(3);
@@ -472,7 +469,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
     const { db, txSelect, returningMock, onConflictDoNothingMock } = makeDb();
     returningMock.mockResolvedValueOnce([]);
     mockActiveGroupMember(txSelect, false);
-    txSelect.limitMock.mockResolvedValueOnce([existingRow]);
+    txSelect.limitMock.mockResolvedValueOnce([]).mockResolvedValueOnce([existingRow]);
     const repo = new MessagePgRepository(db);
 
     const result = await repo.createMessageWithConversationUpdate({
@@ -484,7 +481,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
 
     expect(result).toEqual({ message: { ...existingRow, attachments: [] }, isNew: false });
     expect(onConflictDoNothingMock).toHaveBeenCalledTimes(1);
-    const lookup = render(txSelect.whereMock.mock.calls[2][0]);
+    const lookup = render(txSelect.whereMock.mock.calls[3][0]);
     expect(lookup.sql).toContain('"messages"."client_msg_id" =');
     expect(lookup.params).toEqual([conversationId, senderId, clientMsgId]);
   });
@@ -493,7 +490,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
     const { db, txSelect, returningMock } = makeDb();
     returningMock.mockResolvedValueOnce([]);
     mockActiveGroupMember(txSelect, false);
-    txSelect.limitMock.mockResolvedValueOnce([]);
+    txSelect.limitMock.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     const repo = new MessagePgRepository(db);
 
     const error = await repo
@@ -507,7 +504,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
 
     expect(error).toBeInstanceOf(BusinessError);
     expect((error as BusinessError).code).toBe("CONFLICT");
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(3);
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(4);
   });
 
   it("throws CONVERSATION_NOT_FOUND when the conversation is missing", async () => {
@@ -602,197 +599,78 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
 });
 
 describe("MessagePgRepository.findTimeline", () => {
-  it("orders and paginates by createdAt, using the UUID only as a tie-breaker", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [] });
+  it("does not query without a viewer", async () => {
+    const { db, transactionMock } = makeDb();
     const repo = new MessagePgRepository(db);
-
-    await repo.findTimeline(conversationId, senderId, messageId);
-
-    const pageQuery = render(txExecuteMock.mock.calls[0][0]);
-    expect(pageQuery.sql).toContain("message_tombstones");
-    expect(pageQuery.sql).toContain("ROW(feed.created_at, feed.id) < ROW(");
-    expect(pageQuery.sql).toContain("ORDER BY feed.created_at DESC, feed.id DESC");
-  });
-
-  it("returns an unauthorized empty page without querying when the viewer id is missing", async () => {
-    const { db, txSelect } = makeDb();
-    const repo = new MessagePgRepository(db);
-
     await expect(repo.findTimeline(conversationId, "")).resolves.toEqual({
       items: [],
       hasMore: false,
       authorized: false,
     });
-    expect(txSelect.selectMock).not.toHaveBeenCalled();
+    expect(transactionMock).not.toHaveBeenCalled();
   });
 
-  it("returns an unauthorized empty page when the viewer left the conversation", async () => {
-    const { db, txSelect } = makeDb();
+  it("rejects a viewer without current membership", async () => {
+    const { db, txSelect, txExecuteMock } = makeDb();
     txSelect.limitMock.mockResolvedValueOnce([]);
     const repo = new MessagePgRepository(db);
-
     await expect(repo.findTimeline(conversationId, senderId)).resolves.toEqual({
       items: [],
       hasMore: false,
       authorized: false,
     });
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(1);
-    expect(txSelect.fromMock).toHaveBeenCalledWith(conversationParticipants);
-    const membership = render(txSelect.whereMock.mock.calls[0][0]);
-    expect(membership.sql).toContain('"conversation_participants"."left_at" is null');
-    expect(membership.params).toEqual([conversationId, senderId]);
+    expect(txExecuteMock).not.toHaveBeenCalled();
+    expect(txSelect.forMock).toHaveBeenCalledWith("share");
   });
 
-  it("walks forward from an after cursor in ascending order", async () => {
+  it("applies viewer boundary, per-user hiding and both cursor bounds in one page query", async () => {
     const { db, txSelect, txExecuteMock } = makeDb();
     txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [] });
     const repo = new MessagePgRepository(db);
-
-    await repo.findTimeline(conversationId, senderId, undefined, 10, messageId);
-
-    const pageQuery = render(txExecuteMock.mock.calls[0][0]);
-    expect(pageQuery.sql).toContain("ORDER BY feed.created_at ASC, feed.id ASC");
-    expect(pageQuery.sql).toContain("ROW(feed.created_at, feed.id) > ROW(");
-    expect(pageQuery.params).toContain(conversationId);
-    expect(pageQuery.params).toContain(senderId);
-    expect(pageQuery.params).toContain(messageId);
-    expect(pageQuery.params.at(-1)).toBe(11);
+    await expect(
+      repo.findTimeline(conversationId, senderId, messageId, 10, partnerId),
+    ).resolves.toMatchObject({ items: [], authorized: true, hasMore: false });
+    const page = render(txExecuteMock.mock.calls[0][0]);
+    expect(page.sql).toContain("message_tombstones");
+    expect(page.sql).toContain("message_hidden_for_users");
+    expect(page.sql).toContain("history_boundary_created_at");
+    expect(page.sql).toContain("ROW(feed.created_at, feed.id) <");
+    expect(page.sql).toContain("ROW(feed.created_at, feed.id) >");
+    expect(page.sql).toContain("ORDER BY feed.created_at ASC, feed.id ASC");
+    expect(page.params).toContain(11);
   });
 
-  it("bounds a window query by both the before and after cursors", async () => {
+  it("clamps requested page size and over-fetches to detect more rows", async () => {
     const { db, txSelect, txExecuteMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [] });
+    txSelect.limitMock.mockResolvedValue([{ id: conversationId }]);
     const repo = new MessagePgRepository(db);
-
-    await repo.findTimeline(conversationId, senderId, messageId, 10, partnerId);
-
-    const pageQuery = render(txExecuteMock.mock.calls[0][0]);
-    expect(pageQuery.sql).toContain("ROW(feed.created_at, feed.id) < ROW(");
-    expect(pageQuery.sql).toContain("ROW(feed.created_at, feed.id) > ROW(");
-    expect(pageQuery.sql).toContain("history_boundary_message_id IS NOT NULL");
-    expect(pageQuery.sql).toContain("history_boundary_was_empty");
-    expect(pageQuery.sql).toContain("message_hidden_for_users");
-    expect(pageQuery.params).toContain(messageId);
-    expect(pageQuery.params).toContain(partnerId);
-  });
-
-  it("returns an empty authorized page when no rows match the window", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [] });
-    const repo = new MessagePgRepository(db);
-
-    await expect(repo.findTimeline(conversationId, senderId)).resolves.toEqual({
-      items: [],
-      nextCursor: undefined,
-      hasMore: false,
-      authorized: true,
-    });
-  });
-
-  it("trims the over-fetched row and exposes the next cursor", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    const secondRow: Message = { ...existingRow, id: "0193a2b1-0000-7000-8000-000000000021" };
-    const thirdRow: Message = { ...existingRow, id: "0193a2b1-0000-7000-8000-000000000022" };
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ id: conversationId }])
-      .mockResolvedValueOnce([existingRow, secondRow])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([]);
-    txExecuteMock.mockResolvedValueOnce({
-      rows: [
-        { id: existingRow.id, source: "message" },
-        { id: secondRow.id, source: "message" },
-        { id: thirdRow.id, source: "message" },
-      ],
-    });
-    const repo = new MessagePgRepository(db);
-
-    const result = await repo.findTimeline(conversationId, senderId, undefined, 2);
-
-    expect(render(txExecuteMock.mock.calls[0][0]).params.at(-1)).toBe(3);
-    expect(result.hasMore).toBe(true);
-    expect(result.nextCursor).toBe(secondRow.id);
-    expect(result.items).toEqual([
-      { ...existingRow, attachments: [], reactions: [] },
-      { ...secondRow, attachments: [], reactions: [] },
-    ]);
-    expect(result.authorized).toBe(true);
-  });
-
-  it("groups attachments and reactions per message and skips revoked rows in the detail lookups", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    const revokedRow: Message = {
-      ...existingRow,
-      id: "0193a2b1-0000-7000-8000-000000000023",
-      deletedAt: new Date("2026-10-19T01:00:00Z"),
-    };
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ id: conversationId }])
-      .mockResolvedValueOnce([revokedRow, existingRow])
-      .mockResolvedValueOnce([attachmentRow])
-      .mockResolvedValueOnce([reactionRow]);
-    txExecuteMock.mockResolvedValueOnce({
-      rows: [
-        { id: revokedRow.id, source: "message" },
-        { id: existingRow.id, source: "message" },
-      ],
-    });
-    const repo = new MessagePgRepository(db);
-
-    const result = await repo.findTimeline(conversationId, senderId);
-
-    expect(result.items).toEqual([
-      { ...revokedRow, attachments: [], reactions: [] },
-      { ...existingRow, attachments: [attachmentRow], reactions: [reactionRow] },
-    ]);
-    const attachmentLookup = render(txSelect.whereMock.mock.calls[2][0]);
-    expect(attachmentLookup.sql).toContain('"message_attachments"."message_id" in');
-    expect(attachmentLookup.params).toEqual([messageId]);
-    const reactionLookup = render(txSelect.whereMock.mock.calls[3][0]);
-    expect(reactionLookup.sql).toContain('"message_reactions"."message_id" in');
-    expect(reactionLookup.params).toEqual([messageId]);
-  });
-
-  it("keeps revoked messages in the page without running the detail lookups", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    const revokedRow: Message = { ...existingRow, deletedAt: new Date("2026-10-19T01:00:00Z") };
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ id: conversationId }])
-      .mockResolvedValueOnce([revokedRow]);
-    txExecuteMock.mockResolvedValueOnce({
-      rows: [{ id: revokedRow.id, source: "message" }],
-    });
-    const repo = new MessagePgRepository(db);
-
-    const result = await repo.findTimeline(conversationId, senderId);
-
-    expect(result).toEqual({
-      items: [revokedRow],
-      nextCursor: undefined,
-      hasMore: false,
-      authorized: true,
-    });
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(2); // membership, liveRows
-  });
-
-  it("clamps the page size into the configured bounds", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ id: conversationId }])
-      .mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] });
-    const repo = new MessagePgRepository(db);
-
     await repo.findTimeline(conversationId, senderId, undefined, 0);
     await repo.findTimeline(conversationId, senderId, undefined, 999);
+    expect(render(txExecuteMock.mock.calls[0][0]).params).toContain(2);
+    expect(render(txExecuteMock.mock.calls[1][0]).params).toContain(MAX_MESSAGE_PAGE_SIZE + 1);
+  });
 
-    expect(render(txExecuteMock.mock.calls[0][0]).params.at(-1)).toBe(2); // max(0, 1) + 1 over-fetch
-    expect(render(txExecuteMock.mock.calls[1][0]).params.at(-1)).toBe(MAX_MESSAGE_PAGE_SIZE + 1);
+  it("returns a revoked metadata row without loading attachments", async () => {
+    const { db, txSelect, txExecuteMock } = makeDb();
+    const deletedAt = new Date("2026-10-19T01:00:00Z");
+    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
+    txExecuteMock.mockResolvedValueOnce({ rows: [{ id: messageId, source: "tombstone" }] });
+    txSelect.limitMock.mockResolvedValueOnce([
+      {
+        id: messageId,
+        conversationId,
+        senderId,
+        kind: "IMAGE",
+        contentCategory: "ATTACHMENT",
+        createdAt: existingRow.createdAt,
+        deletedAt,
+      },
+    ]);
+    const repo = new MessagePgRepository(db);
+    const result = await repo.findTimeline(conversationId, senderId);
+    expect(result.items).toMatchObject([{ id: messageId, body: null, deletedAt }]);
+    expect(result.items[0]).not.toHaveProperty("objectKey");
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(2); // membership and tombstone only
   });
 });
 

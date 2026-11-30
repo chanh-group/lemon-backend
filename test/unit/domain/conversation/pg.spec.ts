@@ -159,9 +159,13 @@ function makeTxDb() {
 
   const deleteWhereMock = vi.fn<(condition: SQL) => Promise<unknown>>().mockResolvedValue([]);
   const deleteMock = vi.fn<(table: unknown) => unknown>(() => ({ where: deleteWhereMock }));
+  const txExecuteMock = vi
+    .fn<(query: SQL) => Promise<{ rows: unknown[] }>>()
+    .mockResolvedValue({ rows: [] });
 
   const tx = {
     select: txSelect.selectMock,
+    execute: txExecuteMock,
     insert: insertMock,
     update: updateMock,
     delete: deleteMock,
@@ -178,6 +182,7 @@ function makeTxDb() {
   return {
     db,
     txSelect,
+    txExecuteMock,
     dbSelect,
     insertMock,
     valuesMock,
@@ -1176,18 +1181,14 @@ describe("ConversationPgRepository.addGroupMembers", () => {
           title: groupTitle,
           avatarUrl: null,
           lastMessagePreview: "hey",
-          lastMessageAt: lastAt,
+          lastMessageId: options.latestMsg === null ? null : msgId,
+          lastMessageAt: options.latestMsg === null ? null : lastAt,
           createdAt: convRow.createdAt,
         },
       ])
       .mockResolvedValueOnce([{ role: "ADMIN" }])
       .mockResolvedValueOnce(options.active ?? [{ userId: userAId }, { userId: userBId }])
-      .mockResolvedValueOnce([{ id: userCId, isActive: true }])
-      .mockResolvedValueOnce(
-        options.latestMsg === undefined
-          ? [{ id: msgId, createdAt: lastAt }]
-          : [options.latestMsg].filter(Boolean),
-      );
+      .mockResolvedValueOnce([{ id: userCId, isActive: true }]);
   }
 
   it("adds members under the group row lock and reports the updated member count", async () => {

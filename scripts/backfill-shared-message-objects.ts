@@ -7,7 +7,11 @@ import { createS3Storage, resolveStorageConfig } from "../src/configs/storage.js
 import { MessagePgRepository } from "../src/domain/message/pg.js";
 import { BusinessError } from "../src/utils/errors/business.js";
 
-if (get_env("MESSAGE_HARD_REVOKE_ENABLED", "false") === "true") throw new BusinessError("CONFLICT");
+if (
+  get_env("MESSAGE_HARD_REVOKE_ENABLED", "false") === "true" ||
+  get_env("MESSAGE_COPY_ON_FORWARD_ENABLED", "false") !== "true"
+)
+  throw new BusinessError("CONFLICT");
 const config = resolveStorageConfig(process.env);
 if (config.mode !== "s3") throw new BusinessError("CONFLICT");
 const storage = await createS3Storage(config);
@@ -18,13 +22,7 @@ try {
   for (;;) {
     const refs = await repo.findSharedAttachmentReferences(50);
     if (refs.length === 0) break;
-    let previousKey = "";
     for (const ref of refs) {
-      const groupKey = `${ref.bucket}\0${ref.objectKey}`;
-      if (groupKey !== previousKey) {
-        previousKey = groupKey;
-        continue;
-      }
       if (ref.bucket !== storage.getBucket()) throw new BusinessError("CONFLICT");
       const destinationKey = `chat/${ref.conversationId}/${ref.senderId}/shared-backfill/${uuidv7()}`;
       await repo.queueCleanupCandidates(ref.bucket, [destinationKey]);

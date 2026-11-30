@@ -25,8 +25,14 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
   const db = drizzle(pool, { schema });
   const messageRepo = new MessagePgRepository(db);
   const conversationRepo = new ConversationPgRepository(db);
-  const [senderId, memberId, lateMemberId] = [uuidv7(), uuidv7(), uuidv7()];
+  const [senderId, memberId, lateMemberId, fallbackMemberId] = [
+    uuidv7(),
+    uuidv7(),
+    uuidv7(),
+    uuidv7(),
+  ];
   const conversationId = uuidv7();
+  const fallbackConversationId = uuidv7();
 
   beforeAll(async () => {
     process.env["MESSAGE_HARD_REVOKE_ENABLED"] = "true";
@@ -51,6 +57,12 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
         username: `u${lateMemberId.replaceAll("-", "").slice(-18)}`,
         fullName: "Late Member",
       },
+      {
+        id: fallbackMemberId,
+        email: `${fallbackMemberId}@example.test`,
+        username: `u${fallbackMemberId.replaceAll("-", "").slice(-18)}`,
+        fullName: "Fallback Member",
+      },
     ]);
     await db
       .insert(conversations)
@@ -62,10 +74,16 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
   });
 
   afterAll(async () => {
-    await db.delete(conversations).where(eq(conversations.id, conversationId));
+    await db
+      .delete(conversations)
+      .where(
+        sql`${conversations.id} IN (${conversationId}::uuid, ${fallbackConversationId}::uuid)`,
+      );
     await db
       .delete(users)
-      .where(sql`${users.id} IN (${senderId}::uuid, ${memberId}::uuid, ${lateMemberId}::uuid)`);
+      .where(
+        sql`${users.id} IN (${senderId}::uuid, ${memberId}::uuid, ${lateMemberId}::uuid, ${fallbackMemberId}::uuid)`,
+      );
     await pool.end();
     delete process.env["MESSAGE_HARD_REVOKE_ENABLED"];
     delete process.env["MESSAGE_COPY_ON_FORWARD_ENABLED"];
@@ -73,11 +91,12 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
   });
 
   it("keeps a minimal tombstone, preserves per-user hiding and group boundary", async () => {
+    const firstClientMsgId = uuidv7();
     const first = await messageRepo.createMessageWithConversationUpdate({
       conversationId,
       senderId,
       body: "private before join",
-      clientMsgId: uuidv7(),
+      clientMsgId: firstClientMsgId,
     });
     const firstId = first.message.id;
     await messageRepo.hideForUser(firstId, memberId);
@@ -125,7 +144,69 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
     expect(await messageRepo.findReplyTargets(conversationId, [firstId], lateMemberId)).toEqual([]);
     const target = await messageRepo.findReplyTargets(conversationId, [firstId], senderId);
     expect(target[0]).toMatchObject({ id: firstId, body: null, contentCategory: "MESSAGE" });
+    const newestPage = await messageRepo.findTimeline(conversationId, senderId, undefined, 1);
+    expect(newestPage).toMatchObject({ hasMore: true, nextCursor: second.message.id });
+    expect(newestPage.items.map((m) => m.id)).toEqual([second.message.id]);
+    expect(
+      (
+        await messageRepo.findTimeline(conversationId, senderId, newestPage.nextCursor, 1)
+      ).items.map((m) => m.id),
+    ).toEqual([firstId]);
+    expect(
+      (await messageRepo.findTimeline(conversationId, senderId, undefined, 1, firstId)).items.map(
+        (m) => m.id,
+      ),
+    ).toEqual([second.message.id]);
     expect((await messageRepo.softDelete(firstId, senderId))?.id).toBe(firstId);
+    const retriedSend = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      body: "private before join",
+      clientMsgId: firstClientMsgId,
+    });
+    expect(retriedSend).toMatchObject({ isNew: false, message: { id: firstId, body: null } });
+    expect(await db.select().from(messages).where(eq(messages.id, firstId))).toEqual([]);
+  });
+
+  it("uses the latest tombstone as the boundary if a legacy inbox pointer is missing", async () => {
+    await db.insert(conversations).values({
+      id: fallbackConversationId,
+      kind: "GROUP",
+      title: "Legacy pointer",
+      creatorId: senderId,
+    });
+    await db.insert(conversationParticipants).values({
+      conversationId: fallbackConversationId,
+      userId: senderId,
+      role: "ADMIN",
+      historyBoundaryWasEmpty: true,
+    });
+    const old = await messageRepo.createMessageWithConversationUpdate({
+      conversationId: fallbackConversationId,
+      senderId,
+      body: "old secret",
+      clientMsgId: uuidv7(),
+    });
+    await messageRepo.softDelete(old.message.id, senderId);
+    await db
+      .update(conversations)
+      .set({ lastMessageId: null, lastMessageAt: null })
+      .where(eq(conversations.id, fallbackConversationId));
+
+    await conversationRepo.addGroupMembers(fallbackConversationId, senderId, [fallbackMemberId]);
+    const [membership] = await db
+      .select()
+      .from(conversationParticipants)
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, fallbackConversationId),
+          eq(conversationParticipants.userId, fallbackMemberId),
+        ),
+      );
+    expect(membership?.historyBoundaryMessageId).toBe(old.message.id);
+    expect(
+      (await messageRepo.findTimeline(fallbackConversationId, fallbackMemberId)).items,
+    ).toEqual([]);
   });
 
   it("deletes attachment metadata and queues durable R2 cleanup", async () => {
@@ -174,6 +255,107 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
     const inbox = await conversationRepo.findById(conversationId, senderId);
     expect(inbox?.lastMessagePreview).toBe(MESSAGE_REVOKED_PREVIEW_TOKEN);
     expect(inbox?.lastMessageSenderId).toBe(senderId);
+  });
+
+  it("converts legacy soft-deleted rows without restoring content on send retry", async () => {
+    const clientMsgId = uuidv7();
+    const objectKey = `chat/${conversationId}/${senderId}/${uuidv7()}`;
+    const legacy = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      kind: "FILE",
+      clientMsgId,
+      attachments: [
+        {
+          bucket: "test-bucket",
+          objectKey,
+          kind: "FILE",
+          fileName: "old.txt",
+          mimeType: "text/plain",
+          sizeBytes: 3,
+        },
+      ],
+    });
+    await db
+      .update(messages)
+      .set({ deletedAt: new Date() })
+      .where(eq(messages.id, legacy.message.id));
+    expect(await messageRepo.backfillLegacyRevocations(100)).toBeGreaterThan(0);
+    expect(await db.select().from(messages).where(eq(messages.id, legacy.message.id))).toEqual([]);
+    expect(
+      (
+        await db.select().from(messageTombstones).where(eq(messageTombstones.id, legacy.message.id))
+      )[0],
+    ).toMatchObject({ clientMsgId, contentCategory: "ATTACHMENT" });
+    expect(
+      (
+        await db
+          .select()
+          .from(messageCleanupJobs)
+          .where(eq(messageCleanupJobs.objectKey, objectKey))
+      )[0],
+    ).toMatchObject({ purpose: "REVOKE", status: "PENDING" });
+    const retry = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      kind: "FILE",
+      clientMsgId,
+    });
+    expect(retry).toMatchObject({ isNew: false, message: { id: legacy.message.id, body: null } });
+  });
+
+  it("isolates a legacy shared object so revoking its source cannot remove a valid copy", async () => {
+    const sourceKey = `chat/${conversationId}/${senderId}/legacy-${uuidv7()}`;
+    const destinationKey = `chat/${conversationId}/${senderId}/shared-backfill/${uuidv7()}`;
+    const first = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      kind: "FILE",
+      clientMsgId: uuidv7(),
+    });
+    const second = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      kind: "FILE",
+      clientMsgId: uuidv7(),
+    });
+    await db.insert(messageAttachments).values(
+      [first.message.id, second.message.id].map((messageId) => ({
+        messageId,
+        kind: "FILE" as const,
+        bucket: "test-bucket",
+        objectKey: sourceKey,
+        fileName: "shared.txt",
+        mimeType: "text/plain",
+        sizeBytes: 3,
+      })),
+    );
+    const refs = await messageRepo.findSharedAttachmentReferences(1);
+    expect(refs).toHaveLength(1);
+    expect(refs[0]?.objectKey).toBe(sourceKey);
+    await messageRepo.queueCleanupCandidates("test-bucket", [destinationKey]);
+    expect(
+      await messageRepo.replaceSharedAttachmentKey(
+        refs[0]!.id,
+        "test-bucket",
+        sourceKey,
+        destinationKey,
+      ),
+    ).toBe(true);
+    expect(await messageRepo.findSharedAttachmentReferences(1)).toEqual([]);
+    const [sourceAttachment] = await db
+      .select()
+      .from(messageAttachments)
+      .where(eq(messageAttachments.objectKey, sourceKey));
+    const [copyAttachment] = await db
+      .select()
+      .from(messageAttachments)
+      .where(eq(messageAttachments.objectKey, destinationKey));
+    expect(sourceAttachment).toBeDefined();
+    expect(copyAttachment).toBeDefined();
+    await messageRepo.softDelete(sourceAttachment!.messageId, senderId);
+    expect(await messageRepo.hasLiveObjectReference("test-bucket", sourceKey)).toBe(false);
+    expect(await messageRepo.hasLiveObjectReference("test-bucket", destinationKey)).toBe(true);
   });
 
   it("retries object deletion and finishes only after HEAD confirms it is gone", async () => {

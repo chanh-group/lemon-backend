@@ -552,14 +552,15 @@ describe("Direct Chat 1-1 with Real JWT Auth (E2E)", () => {
     expect(res.body.code).toBe("MESSAGE_REVOKED");
   });
 
-  it("DELETE /api/messages/:id - should return 400 MESSAGE_REVOKED if revoked again", async () => {
+  it("DELETE /api/messages/:id - returns the same tombstone when retried", async () => {
     const res = await request(app.getHttpServer())
       .delete(`/api/messages/${messageId}`)
       .set("Authorization", `Bearer ${tokenA}`)
-      .expect(400);
+      .expect(200);
 
-    expect(res.body.success).toBe(false);
-    expect(res.body.code).toBe("MESSAGE_REVOKED");
+    expect(res.body.success).toBe(true);
+    expect(res.body.data).toMatchObject({ id: messageId, body: null });
+    expect(res.body.data.deletedAt).toBeTruthy();
   });
 
   it("PATCH /api/messages/:id - should reject editing by someone who is not the sender with 403 FORBIDDEN", async () => {

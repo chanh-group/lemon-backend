@@ -200,6 +200,21 @@ export class MessagePgRepository implements MessageRepository {
           if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
         }
 
+        if (messageData.clientMsgId) {
+          const [revokedRetry] = await tx
+            .select()
+            .from(messageTombstones)
+            .where(
+              and(
+                eq(messageTombstones.conversationId, messageData.conversationId),
+                eq(messageTombstones.senderId, messageData.senderId),
+                eq(messageTombstones.clientMsgId, messageData.clientMsgId),
+              ),
+            )
+            .limit(1);
+          if (revokedRetry) return { message: revokedMessage(revokedRetry), isNew: false };
+        }
+
         if (messageData.forwardSourceMessageId) {
           const [source] = await tx
             .select({ id: messages.id })
@@ -1081,17 +1096,20 @@ export class MessagePgRepository implements MessageRepository {
       senderId: string;
       sizeBytes: string;
     }>(sql`
-      SELECT a.id, a.bucket, a.object_key AS "objectKey", a.message_id AS "messageId",
-        m.conversation_id AS "conversationId", m.sender_id AS "senderId",
-        a.size_bytes::text AS "sizeBytes"
-      FROM message_attachments a JOIN messages m ON m.id = a.message_id
-      JOIN (
+      SELECT candidate.* FROM (
         SELECT a2.bucket, a2.object_key FROM message_attachments a2
         JOIN messages m2 ON m2.id = a2.message_id AND m2.deleted_at IS NULL
         GROUP BY a2.bucket, a2.object_key HAVING count(*) > 1
         ORDER BY a2.bucket, a2.object_key LIMIT ${limit}
-      ) dup ON dup.bucket = a.bucket AND dup.object_key = a.object_key
-      WHERE m.deleted_at IS NULL ORDER BY a.bucket, a.object_key, a.id
+      ) dup CROSS JOIN LATERAL (
+        SELECT a.id, a.bucket, a.object_key AS "objectKey", a.message_id AS "messageId",
+          m.conversation_id AS "conversationId", m.sender_id AS "senderId",
+          a.size_bytes::text AS "sizeBytes"
+        FROM message_attachments a JOIN messages m ON m.id = a.message_id
+        WHERE a.bucket = dup.bucket AND a.object_key = dup.object_key AND m.deleted_at IS NULL
+        ORDER BY a.id DESC LIMIT 1
+      ) candidate
+      ORDER BY candidate.bucket, candidate."objectKey"
     `);
     return result.rows.map((row) => ({ ...row, sizeBytes: Number(row.sizeBytes) }));
   }
@@ -1165,6 +1183,7 @@ export class MessagePgRepository implements MessageRepository {
             conversationId: row.conversationId,
             senderId: row.senderId,
             kind: row.kind,
+            clientMsgId: row.clientMsgId,
             contentCategory: revokedCategory(row.kind, byMessage.get(row.id) ?? []),
             createdAt: row.createdAt,
             deletedAt: row.deletedAt!,
@@ -1303,6 +1322,7 @@ export class MessagePgRepository implements MessageRepository {
           conversationId: message.conversationId,
           senderId: message.senderId,
           kind: message.kind,
+          clientMsgId: message.clientMsgId,
           contentCategory: revokedCategory(message.kind, attachments),
           createdAt: message.createdAt,
           deletedAt: revokedAt,

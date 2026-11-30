@@ -373,14 +373,19 @@ export class ConversationPgRepository implements ConversationRepository {
       let boundaryId = group.lastMessageId;
       let boundaryAt = group.lastMessageAt;
       if (!boundaryId || !boundaryAt) {
-        const [latestMsg] = await tx
-          .select({ id: messages.id, createdAt: messages.createdAt })
-          .from(messages)
-          .where(eq(messages.conversationId, conversationId))
-          .orderBy(desc(messages.createdAt), desc(messages.id))
-          .limit(1);
-        boundaryId = latestMsg?.id ?? null;
-        boundaryAt = latestMsg?.createdAt ?? null;
+        // A legacy conversation can have a missing inbox pointer even though
+        // tombstones remain. Treating that state as empty would expose old
+        // revoked messages to the next member.
+        const latest = await tx.execute<{ id: string; createdAt: string | Date }>(sql`
+          SELECT feed.id, feed.created_at AS "createdAt" FROM (
+            SELECT id, created_at FROM messages WHERE conversation_id = ${conversationId}::uuid
+            UNION ALL
+            SELECT id, created_at FROM message_tombstones WHERE conversation_id = ${conversationId}::uuid
+          ) feed ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1
+        `);
+        boundaryId = latest.rows[0]?.id ?? null;
+        const latestAt = latest.rows[0]?.createdAt;
+        boundaryAt = latestAt ? (latestAt instanceof Date ? latestAt : new Date(latestAt)) : null;
       }
       const boundaryWasEmpty = !boundaryId;
 

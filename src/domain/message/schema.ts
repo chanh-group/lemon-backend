@@ -106,7 +106,7 @@ export const messages = pgTable(
   ],
 );
 
-/** Permanent metadata only; no body, attachment key, story preview, or client request ID. */
+/** Permanent metadata only; no body, attachment key, or story preview. */
 export const messageTombstones = pgTable(
   "message_tombstones",
   {
@@ -118,11 +118,16 @@ export const messageTombstones = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     kind: messageKindEnum("kind").notNull(),
+    // Preserve send idempotency after the content row is physically deleted.
+    clientMsgId: text("client_msg_id"),
     contentCategory: revokedContentCategoryEnum("content_category").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }).notNull(),
   },
   (table) => [
+    uniqueIndex("message_tombstones_client_msg_uq")
+      .on(table.conversationId, table.senderId, table.clientMsgId)
+      .where(sql`${table.clientMsgId} IS NOT NULL`),
     index("message_tombstones_timeline_idx").on(
       table.conversationId,
       table.createdAt.desc(),

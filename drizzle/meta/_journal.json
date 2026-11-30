@@ -232,6 +232,13 @@
       "when": 1796047570028,
       "tag": "0032_absent_outlaw_kid",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796049985894,
+      "tag": "0033_magenta_silvermane",
+      "breakpoints": true
     }
   ]
 }
