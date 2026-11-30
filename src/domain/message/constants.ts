@@ -12,5 +12,15 @@ export const MESSAGE_OBJECT_KEY_MAX_LENGTH = 512;
 export const MESSAGE_FILE_NAME_MAX_LENGTH = 255;
 export const MESSAGE_MIME_TYPE_MAX_LENGTH = 255;
 export const ATTACHMENT_URL_TTL_SECS = 86400;
+/** Wait beyond an issued upload URL's lifetime before confirming object removal. */
+export const MESSAGE_CLEANUP_SAFETY_SECS = 60;
+export const MESSAGE_CLEANUP_BATCH_SIZE = 100;
+export const MESSAGE_CLEANUP_CONCURRENCY = 4;
+export const MESSAGE_CLEANUP_MAX_ATTEMPTS = 12;
+export const MESSAGE_CLEANUP_LEASE_SECS = 300;
+export const MESSAGE_CLEANUP_INTERVAL_MS = 60_000;
+export const MESSAGE_CLEANUP_REFERENCE_DELAY_SECS = 3600;
+export const MESSAGE_CLEANUP_RETRY_BASE_SECS = 60;
+export const MESSAGE_CLEANUP_RETRY_MAX_SECS = 3600;
 export const ALLOWED_MESSAGE_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"] as const;
 export type AllowedMessageReaction = (typeof ALLOWED_MESSAGE_REACTIONS)[number];

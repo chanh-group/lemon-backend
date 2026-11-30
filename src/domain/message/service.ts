@@ -1,5 +1,7 @@
 import { Inject, Injectable, Optional } from "@nestjs/common";
+import { v7 as uuidv7 } from "uuid";
 import { BusinessError } from "../../utils/errors/business.js";
+import { get_env } from "../../helpers/index.js";
 import {
   CONVERSATION_REPOSITORY,
   type ConversationRepository,
@@ -179,7 +181,7 @@ export class MessageService {
       body: message.deletedAt ? null : message.body,
       deletedAt: message.deletedAt,
       storyPreview: message.deletedAt ? null : message.storyPreview,
-      contentCategory: this.inferContentCategory(message),
+      contentCategory: message.contentCategory ?? this.inferContentCategory(message),
     };
   }
 
@@ -225,7 +227,7 @@ export class MessageService {
 
     const kind = sourceMessage ? (sourceMessage.kind as SendMessageDto["kind"]) : dto.kind;
     const body = sourceMessage ? (sourceMessage.body ?? undefined) : dto.body;
-    const attachments = sourceMessage
+    let attachments = sourceMessage
       ? sourceMessage.attachments?.map((attachment) => ({
           objectKey: attachment.objectKey,
           fileName: attachment.fileName,
@@ -305,6 +307,44 @@ export class MessageService {
       }
     }
 
+    if (
+      sourceMessage?.attachments?.length &&
+      storage &&
+      get_env("MESSAGE_COPY_ON_FORWARD_ENABLED", "false") === "true"
+    ) {
+      const sources = sourceMessage.attachments;
+      const copies = sources.map((attachment) => ({
+        objectKey: `chat/${conversationId}/${senderId}/forward/${uuidv7()}`,
+        fileName: attachment.fileName,
+        mimeType: attachment.mimeType,
+        sizeBytes: Number(attachment.sizeBytes),
+        kind: attachment.kind,
+        width: attachment.width ?? undefined,
+        height: attachment.height ?? undefined,
+        durationMs: attachment.durationMs ?? undefined,
+        checksum: attachment.checksum ?? undefined,
+      }));
+      const keys = copies.map(({ objectKey }) => objectKey);
+      await this.messageRepo.queueCleanupCandidates(bucket, keys);
+      await Promise.all(
+        sources.map((attachment, index) =>
+          storage.copyObject({
+            sourceBucket: attachment.bucket,
+            sourceKey: attachment.objectKey,
+            destinationKey: copies[index]!.objectKey,
+          }),
+        ),
+      );
+      const copiedObjects = await Promise.all(keys.map((key) => storage.headObject(key)));
+      if (
+        copiedObjects.some(
+          (object, index) => !object || object.contentLength !== copies[index]!.sizeBytes,
+        )
+      )
+        throw new BusinessError("OBJECT_NOT_UPLOADED");
+      attachments = copies;
+    }
+
     const attachmentsToInsert = attachments?.map((att) => ({
       bucket,
       objectKey: att.objectKey,
@@ -331,6 +371,7 @@ export class MessageService {
       replyToId: dto.replyToId,
       attachments: attachmentsToInsert,
       isForwarded: Boolean(sourceMessage || dto.isForwarded),
+      ...(sourceMessage && { forwardSourceMessageId: sourceMessage.id }),
       ...(directPartnerId
         ? { requiredFriendship: { userAId: senderId, userBId: directPartnerId } }
         : {}),
@@ -586,14 +627,13 @@ export class MessageService {
     if (!(await this.convRepo.canAccessMessage(msg.conversationId, userId, msg.id)))
       throw new BusinessError("MESSAGE_NOT_FOUND");
 
-    if (msg.deletedAt) {
-      throw new BusinessError("MESSAGE_REVOKED");
+    if (msg.senderId !== userId) {
+      throw new BusinessError("FORBIDDEN");
     }
 
     if (msg.kind === "CALL") throw new BusinessError("BAD_REQUEST");
-
-    if (msg.senderId !== userId) {
-      throw new BusinessError("FORBIDDEN");
+    if (msg.deletedAt) {
+      return this.attachSender(await toMessageResponseAsync(msg, this.storage));
     }
 
     const revoked = await this.messageRepo.softDelete(messageId, userId);

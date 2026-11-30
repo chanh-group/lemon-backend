@@ -9,6 +9,7 @@ import { STORY_REPOSITORY } from "../story/repository.js";
 import { StoryPgRepository } from "../story/pg.js";
 import { MESSAGE_REPOSITORY } from "./repository.js";
 import { MessageService } from "./service.js";
+import { MessageCleanupService } from "./cleanup.js";
 
 @Module({
   imports: [ConversationModule, FriendModule, RealtimeModule, RateLimitModule],
@@ -25,6 +26,7 @@ import { MessageService } from "./service.js";
       useClass: StoryPgRepository,
     },
     MessageService,
+    MessageCleanupService,
   ],
   exports: [MESSAGE_REPOSITORY, MessageService],
 })
