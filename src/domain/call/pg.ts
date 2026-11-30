@@ -13,7 +13,7 @@ import {
   MAX_CALL_PAGE_SIZE,
 } from "./constants.js";
 import type { CallRepository, CreateCallInput, UpdateCallStatusInput } from "./repository.js";
-import { calls, type Call } from "./schema.js";
+import { callHistoryHiddenForUsers, calls, type Call } from "./schema.js";
 import type { CallWithUsers } from "./types.js";
 
 const callerAlias = alias(users, "call_caller");
@@ -60,7 +60,9 @@ export class CallPgRepository implements CallRepository {
   }
 
   private notHiddenForUser(userId: string) {
-    return sql`NOT EXISTS (
+    return sql`NOT EXISTS (SELECT 1 FROM call_history_hidden_for_users h
+      WHERE h.call_id = ${calls.id} AND h.user_id = ${userId}::uuid)
+      AND NOT EXISTS (
       SELECT 1 FROM messages call_marker
       JOIN message_hidden_for_users hidden ON hidden.message_id = call_marker.id
       WHERE call_marker.call_id = ${calls.id} AND hidden.user_id = ${userId}::uuid
@@ -68,6 +70,17 @@ export class CallPgRepository implements CallRepository {
   }
 
   async isHiddenForUser(callId: string, userId: string): Promise<boolean> {
+    const [historyHidden] = await this.db
+      .select({ callId: callHistoryHiddenForUsers.callId })
+      .from(callHistoryHiddenForUsers)
+      .where(
+        and(
+          eq(callHistoryHiddenForUsers.callId, callId),
+          eq(callHistoryHiddenForUsers.userId, userId),
+        ),
+      )
+      .limit(1);
+    if (historyHidden) return true;
     const [row] = await this.db
       .select({ id: messageHiddenForUsers.messageId })
       .from(messages)
@@ -75,6 +88,13 @@ export class CallPgRepository implements CallRepository {
       .where(and(eq(messages.callId, callId), eq(messageHiddenForUsers.userId, userId)))
       .limit(1);
     return Boolean(row);
+  }
+
+  async hideHistoryForUser(callId: string, userId: string): Promise<void> {
+    await this.db
+      .insert(callHistoryHiddenForUsers)
+      .values({ callId, userId })
+      .onConflictDoNothing();
   }
 
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {

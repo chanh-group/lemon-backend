@@ -14,7 +14,7 @@ import {
   conversationParticipants,
   conversations,
 } from "../../../../src/domain/conversation/schema.js";
-import { messages } from "../../../../src/domain/message/schema.js";
+import { messageTombstones, messages } from "../../../../src/domain/message/schema.js";
 import { users } from "../../../../src/domain/user/schema.js";
 import { BusinessError } from "../../../../src/utils/errors/business.js";
 
@@ -2297,6 +2297,61 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     await expect(repo.updateLastRead(convRow.id, userAId, msgId)).rejects.toMatchObject({
       code: "BAD_REQUEST",
     });
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(txSelect.fromMock).toHaveBeenCalledWith(messageTombstones);
+  });
+
+  it("advances the read marker to a visible revoked message tombstone", async () => {
+    const { db, txSelect, updateMock, setMock } = makeTxDb();
+    txSelect.limitMock
+      .mockResolvedValueOnce([
+        {
+          lastReadMessageId: lastReadId,
+          lastReadMessageCreatedAt: t1,
+          historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: t1,
+          historyBoundaryWasEmpty: false,
+          joinedAt: t0,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: msgId, createdAt: t3 }]);
+    const repo = new ConversationPgRepository(db);
+
+    await repo.updateLastRead(convRow.id, userAId, msgId);
+
+    expect(updateMock).toHaveBeenCalledWith(conversationParticipants);
+    expect(setMock).toHaveBeenCalledWith({
+      lastReadMessageId: msgId,
+      lastReadMessageCreatedAt: t3,
+      lastReadAt: expect.anything(),
+    });
+    const where = render(txSelect.whereMock.mock.calls[4][0]);
+    expect(where.sql).toContain('"message_tombstones"."id" =');
+    expect(where.sql).toContain('"message_tombstones"."conversation_id" =');
+    expect(where.params.slice(0, 2)).toEqual([msgId, convRow.id]);
+    const hiddenSubquery = render(txSelect.whereMock.mock.calls[3][0]);
+    expect(hiddenSubquery.sql).toContain('"message_hidden_for_users"."message_id" =');
+    expect(hiddenSubquery.params).toEqual([userAId]);
+  });
+
+  it("does not move the read marker backwards to an older tombstone", async () => {
+    const { db, txSelect, updateMock } = makeTxDb();
+    txSelect.limitMock
+      .mockResolvedValueOnce([
+        {
+          lastReadMessageId: lastReadId,
+          lastReadMessageCreatedAt: t3,
+          historyBoundaryMessageId: null,
+          historyBoundaryWasEmpty: true,
+          joinedAt: t0,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: msgId, createdAt: t2 }]);
+    const repo = new ConversationPgRepository(db);
+
+    await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toBeUndefined();
     expect(updateMock).not.toHaveBeenCalled();
   });
 

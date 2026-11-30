@@ -40,6 +40,7 @@ export interface CallRepository {
   ): Promise<CursorPage<CallWithUsers>>;
   cleanupStaleCalls(thresholdDate?: Date): Promise<Array<CallWithUsers>>;
   isHiddenForUser(callId: string, userId: string): Promise<boolean>;
+  hideHistoryForUser(callId: string, userId: string): Promise<void>;
 }
 
 export const CALL_REPOSITORY = Symbol("CALL_REPOSITORY");

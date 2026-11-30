@@ -1026,10 +1026,7 @@ describe("MessagePgRepository.hideForUser", () => {
 
   it("throws MESSAGE_NOT_FOUND when the conversation has been deleted", async () => {
     const { db, txSelect } = makeDb();
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ conversationId }])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([]); // soft-deleted conversation
+    txSelect.limitMock.mockResolvedValueOnce([{ conversationId }]).mockResolvedValueOnce([]); // soft-deleted conversation
     const repo = new MessagePgRepository(db);
 
     await expect(repo.hideForUser(messageId, senderId)).rejects.toMatchObject({
@@ -1041,7 +1038,6 @@ describe("MessagePgRepository.hideForUser", () => {
     const { db, txSelect } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ conversationId }])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ id: conversationId }])
       .mockResolvedValueOnce([]); // no active membership
     const repo = new MessagePgRepository(db);
@@ -1055,7 +1051,6 @@ describe("MessagePgRepository.hideForUser", () => {
     const { db, txSelect, txExecuteMock } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ conversationId }])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ id: conversationId }])
       .mockResolvedValueOnce([
         { historyBoundaryMessageId: boundaryId, historyBoundaryCreatedAt: joinedAt, joinedAt },
@@ -1088,7 +1083,6 @@ describe("MessagePgRepository.hideForUser", () => {
     } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ conversationId }])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ id: conversationId }])
       .mockResolvedValueOnce([
         {
@@ -1121,7 +1115,6 @@ describe("MessagePgRepository.hideForUser", () => {
     const { db, txSelect, txExecuteMock, returningMock, updateMock } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ conversationId }])
-      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ id: conversationId }])
       .mockResolvedValueOnce([
         {

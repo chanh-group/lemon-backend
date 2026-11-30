@@ -27,6 +27,7 @@ describe("CallService", () => {
   let findCallsByUserMock: Mock;
   let cleanupStaleCallsMock: Mock;
   let isHiddenForUserMock: Mock;
+  let hideHistoryForUserMock: Mock;
 
   let convFindByIdMock: Mock;
   let convExistsByIdMock: Mock;
@@ -117,6 +118,7 @@ describe("CallService", () => {
     findCallsByUserMock = vi.fn().mockResolvedValue({ items: [mockCall], hasMore: false });
     cleanupStaleCallsMock = vi.fn().mockResolvedValue([]);
     isHiddenForUserMock = vi.fn().mockResolvedValue(false);
+    hideHistoryForUserMock = vi.fn().mockResolvedValue(undefined);
 
     const callRepo = {
       createCall: createCallMock,
@@ -127,6 +129,7 @@ describe("CallService", () => {
       findCallsByUser: findCallsByUserMock,
       cleanupStaleCalls: cleanupStaleCallsMock,
       isHiddenForUser: isHiddenForUserMock,
+      hideHistoryForUser: hideHistoryForUserMock,
     } as unknown as CallRepository;
 
     convFindByIdMock = vi.fn().mockResolvedValue(mockConv);
@@ -879,6 +882,31 @@ describe("CallService", () => {
       await expect(service.getCallById("stranger", callId)).rejects.toThrow(
         new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT"),
       );
+    });
+  });
+
+  describe("hideCallHistory", () => {
+    it("hides a finished call only for its participant and is safe to repeat", async () => {
+      findByIdMock.mockResolvedValue({ ...mockCall, status: "COMPLETED" });
+      await service.hideCallHistory(callerId, callId);
+      await service.hideCallHistory(callerId, callId);
+      expect(hideHistoryForUserMock).toHaveBeenCalledTimes(2);
+      expect(hideHistoryForUserMock).toHaveBeenCalledWith(callId, callerId);
+    });
+
+    it("does not disclose another user's call", async () => {
+      findByIdMock.mockResolvedValue({ ...mockCall, status: "COMPLETED" });
+      await expect(service.hideCallHistory("stranger", callId)).rejects.toMatchObject({
+        code: "CALL_NOT_FOUND",
+      });
+      expect(hideHistoryForUserMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses to remove an active call from history", async () => {
+      await expect(service.hideCallHistory(callerId, callId)).rejects.toMatchObject({
+        code: "CALL_INVALID_STATE",
+      });
+      expect(hideHistoryForUserMock).not.toHaveBeenCalled();
     });
   });
 

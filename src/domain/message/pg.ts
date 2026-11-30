@@ -463,30 +463,19 @@ export class MessagePgRepository implements MessageRepository {
       const pageRows = page.rows;
       const hasMore = pageRows.length > queryLimit;
       const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
-      const [liveRows, tombstoneRows] = await Promise.all([
-        selected.some((row) => row.source === "message")
-          ? tx
-              .select()
-              .from(messages)
-              .where(
-                inArray(
-                  messages.id,
-                  selected.filter((row) => row.source === "message").map((row) => row.id),
-                ),
-              )
-          : Promise.resolve([]),
-        selected.some((row) => row.source === "tombstone")
-          ? tx
-              .select()
-              .from(messageTombstones)
-              .where(
-                inArray(
-                  messageTombstones.id,
-                  selected.filter((row) => row.source === "tombstone").map((row) => row.id),
-                ),
-              )
-          : Promise.resolve([]),
-      ]);
+      const liveIds = selected.filter((row) => row.source === "message").map((row) => row.id);
+      const tombstoneIds = selected
+        .filter((row) => row.source === "tombstone")
+        .map((row) => row.id);
+      const liveRows = liveIds.length
+        ? await tx.select().from(messages).where(inArray(messages.id, liveIds))
+        : [];
+      const tombstoneRows = tombstoneIds.length
+        ? await tx
+            .select()
+            .from(messageTombstones)
+            .where(inArray(messageTombstones.id, tombstoneIds))
+        : [];
       const byId = new Map<string, Message>([
         ...liveRows.map((row) => [row.id, row] as const),
         ...tombstoneRows.map((row) => [row.id, revokedMessage(row)] as const),
@@ -509,32 +498,31 @@ export class MessagePgRepository implements MessageRepository {
       const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
       if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
       const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
-      const [attachmentRows, reactionRows, callRows] = await Promise.all([
-        tx
-          .select({
-            id: messageAttachments.id,
-            messageId: messageAttachments.messageId,
-            kind: messageAttachments.kind,
-            objectKey: messageAttachments.objectKey,
-            fileName: messageAttachments.fileName,
-            mimeType: messageAttachments.mimeType,
-            sizeBytes: messageAttachments.sizeBytes,
-            width: messageAttachments.width,
-            height: messageAttachments.height,
-            durationMs: messageAttachments.durationMs,
-          })
-          .from(messageAttachments)
-          .where(inArray(messageAttachments.messageId, messageIds)),
-        tx
-          .select({
-            messageId: messageReactions.messageId,
-            userId: messageReactions.userId,
-            emoji: messageReactions.emoji,
-          })
-          .from(messageReactions)
-          .where(inArray(messageReactions.messageId, messageIds)),
-        callIds.length > 0 ? tx.select().from(calls).where(inArray(calls.id, callIds)) : [],
-      ]);
+      const attachmentRows = await tx
+        .select({
+          id: messageAttachments.id,
+          messageId: messageAttachments.messageId,
+          kind: messageAttachments.kind,
+          objectKey: messageAttachments.objectKey,
+          fileName: messageAttachments.fileName,
+          mimeType: messageAttachments.mimeType,
+          sizeBytes: messageAttachments.sizeBytes,
+          width: messageAttachments.width,
+          height: messageAttachments.height,
+          durationMs: messageAttachments.durationMs,
+        })
+        .from(messageAttachments)
+        .where(inArray(messageAttachments.messageId, messageIds));
+      const reactionRows = await tx
+        .select({
+          messageId: messageReactions.messageId,
+          userId: messageReactions.userId,
+          emoji: messageReactions.emoji,
+        })
+        .from(messageReactions)
+        .where(inArray(messageReactions.messageId, messageIds));
+      const callRows =
+        callIds.length > 0 ? await tx.select().from(calls).where(inArray(calls.id, callIds)) : [];
 
       const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
       for (const att of attachmentRows) {
@@ -572,18 +560,19 @@ export class MessagePgRepository implements MessageRepository {
     userId: string,
   ): Promise<{ conversationId: string; inserted: boolean }> {
     return this.db.transaction(async (tx) => {
-      const [[live], [tombstone]] = await Promise.all([
-        tx
-          .select({ conversationId: messages.conversationId })
-          .from(messages)
-          .where(eq(messages.id, messageId))
-          .limit(1),
-        tx
-          .select({ conversationId: messageTombstones.conversationId })
-          .from(messageTombstones)
-          .where(eq(messageTombstones.id, messageId))
-          .limit(1),
-      ]);
+      const [live] = await tx
+        .select({ conversationId: messages.conversationId })
+        .from(messages)
+        .where(eq(messages.id, messageId))
+        .limit(1);
+      // A transaction uses one pg client; do not run concurrent queries on it.
+      const [tombstone] = live
+        ? [undefined]
+        : await tx
+            .select({ conversationId: messageTombstones.conversationId })
+            .from(messageTombstones)
+            .where(eq(messageTombstones.id, messageId))
+            .limit(1);
       const message = live ?? tombstone;
       if (!message) throw new BusinessError("MESSAGE_NOT_FOUND");
 

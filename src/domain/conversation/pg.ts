@@ -167,10 +167,22 @@ export class ConversationPgRepository implements ConversationRepository {
           AND cp.conversation_id = m.conversation_id AND cp.history_boundary_created_at IS NULL
         RETURNING cp.user_id
       `);
+      const tombstoneBoundaries = await tx.execute(sql`
+        UPDATE conversation_participants cp SET history_boundary_created_at = t.created_at
+        FROM message_tombstones t WHERE cp.history_boundary_message_id = t.id
+          AND cp.conversation_id = t.conversation_id AND cp.history_boundary_created_at IS NULL
+        RETURNING cp.user_id
+      `);
       const reads = await tx.execute(sql`
         UPDATE conversation_participants cp SET last_read_message_created_at = m.created_at
         FROM messages m WHERE cp.last_read_message_id = m.id
           AND cp.conversation_id = m.conversation_id AND cp.last_read_message_created_at IS NULL
+        RETURNING cp.user_id
+      `);
+      const tombstoneReads = await tx.execute(sql`
+        UPDATE conversation_participants cp SET last_read_message_created_at = t.created_at
+        FROM message_tombstones t WHERE cp.last_read_message_id = t.id
+          AND cp.conversation_id = t.conversation_id AND cp.last_read_message_created_at IS NULL
         RETURNING cp.user_id
       `);
       const unresolved = await tx.execute<{
@@ -183,8 +195,8 @@ export class ConversationPgRepository implements ConversationRepository {
         FROM conversation_participants
       `);
       return {
-        boundaries: boundaries.rows.length,
-        reads: reads.rows.length,
+        boundaries: boundaries.rows.length + tombstoneBoundaries.rows.length,
+        reads: reads.rows.length + tombstoneReads.rows.length,
         unresolvedBoundaries: unresolved.rows[0]?.boundaries ?? 0,
         unresolvedReads: unresolved.rows[0]?.reads ?? 0,
       };
@@ -1386,7 +1398,7 @@ export class ConversationPgRepository implements ConversationRepository {
         .limit(1);
       if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
-      const [message] = await tx
+      const [liveMessage] = await tx
         .select({ id: messages.id, createdAt: messages.createdAt })
         .from(messages)
         .where(
@@ -1407,6 +1419,33 @@ export class ConversationPgRepository implements ConversationRepository {
           ),
         )
         .limit(1);
+      // A revoked message remains visible as a tombstone and can be the
+      // newest item the client has seen. Keep the read cursor on that ID.
+      let message = liveMessage;
+      if (!message) {
+        const [tombstone] = await tx
+          .select({ id: messageTombstones.id, createdAt: messageTombstones.createdAt })
+          .from(messageTombstones)
+          .where(
+            and(
+              eq(messageTombstones.id, messageId),
+              eq(messageTombstones.conversationId, conversationId),
+              notExists(
+                tx
+                  .select({ messageId: messageHiddenForUsers.messageId })
+                  .from(messageHiddenForUsers)
+                  .where(
+                    and(
+                      eq(messageHiddenForUsers.messageId, messageTombstones.id),
+                      eq(messageHiddenForUsers.userId, userId),
+                    ),
+                  ),
+              ),
+            ),
+          )
+          .limit(1);
+        message = tombstone;
+      }
       if (
         !message ||
         (participant.historyBoundaryMessageId && !participant.historyBoundaryCreatedAt)

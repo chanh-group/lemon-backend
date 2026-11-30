@@ -156,6 +156,43 @@ describe.skipIf(!localTestDatabase)("call timeline events on isolated PostgreSQL
     expect(await conversationRepo.countUnread(conversationId, calleeId)).toBe(1);
   });
 
+  it("deletes one history entry for me without removing the chat marker or the shared call", async () => {
+    const privateCallId = uuidv7();
+    await db.insert(calls).values({
+      id: privateCallId,
+      conversationId,
+      callerId,
+      calleeId,
+      media: "VOICE",
+      status: "RINGING",
+    });
+    const endedAt = new Date();
+    await callRepo.updateStatus(privateCallId, ["RINGING"], {
+      status: "COMPLETED",
+      answeredAt: endedAt,
+      endedAt,
+    });
+    await callRepo.hideHistoryForUser(privateCallId, calleeId);
+    await callRepo.hideHistoryForUser(privateCallId, calleeId);
+    expect(
+      (await callRepo.findCallsByUser(calleeId, 10)).items.map((call) => call.id),
+    ).not.toContain(privateCallId);
+    expect(
+      (await callRepo.findCallsByConversation(conversationId, calleeId, 10)).items.map(
+        (call) => call.id,
+      ),
+    ).not.toContain(privateCallId);
+    expect((await callRepo.findCallsByUser(callerId, 10)).items.map((call) => call.id)).toContain(
+      privateCallId,
+    );
+    expect(
+      (await messageRepo.findTimeline(conversationId, calleeId)).items.some(
+        (item) => item.callId === privateCallId,
+      ),
+    ).toBe(true);
+    expect(await callRepo.findById(privateCallId)).not.toBeNull();
+  });
+
   it("backfills a legacy terminal call once without moving the inbox or adding unread", async () => {
     const legacyCallId = uuidv7();
     const endedAt = new Date();

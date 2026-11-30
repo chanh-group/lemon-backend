@@ -132,6 +132,63 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
       .where(eq(messageTombstones.id, firstId));
     expect(tombstone).toHaveLength(1);
     expect(tombstone[0]).not.toHaveProperty("body");
+    expect(await conversationRepo.canAccessMessage(conversationId, senderId, firstId)).toBe(true);
+    await conversationRepo.updateLastRead(conversationId, senderId, firstId);
+    const [readMarker] = await db
+      .select({
+        id: conversationParticipants.lastReadMessageId,
+        createdAt: conversationParticipants.lastReadMessageCreatedAt,
+      })
+      .from(conversationParticipants)
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, conversationId),
+          eq(conversationParticipants.userId, senderId),
+        ),
+      );
+    expect(readMarker).toEqual({ id: firstId, createdAt: tombstone[0].createdAt });
+    // Simulate an existing cursor whose timestamp was not populated before
+    // the referenced message was hard-revoked.
+    await db
+      .update(conversationParticipants)
+      .set({ lastReadMessageCreatedAt: null })
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, conversationId),
+          eq(conversationParticipants.userId, senderId),
+        ),
+      );
+    await db
+      .update(conversationParticipants)
+      .set({ historyBoundaryCreatedAt: null })
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, conversationId),
+          eq(conversationParticipants.userId, lateMemberId),
+        ),
+      );
+    const backfill = await conversationRepo.backfillRevocationBoundaries();
+    expect(backfill).toMatchObject({ unresolvedBoundaries: 0, unresolvedReads: 0 });
+    expect(backfill.boundaries).toBeGreaterThanOrEqual(1);
+    expect(backfill.reads).toBeGreaterThanOrEqual(1);
+    const [restoredRead] = await db
+      .select({ createdAt: conversationParticipants.lastReadMessageCreatedAt })
+      .from(conversationParticipants)
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, conversationId),
+          eq(conversationParticipants.userId, senderId),
+        ),
+      );
+    expect(restoredRead.createdAt).toEqual(tombstone[0].createdAt);
+    await expect(
+      conversationRepo.updateLastRead(conversationId, memberId, firstId),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+    await expect(
+      conversationRepo.updateLastRead(conversationId, lateMemberId, firstId),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(
       (await messageRepo.findTimeline(conversationId, senderId)).items.map((m) => m.id),
     ).toContain(firstId);

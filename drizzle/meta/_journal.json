@@ -239,6 +239,13 @@
       "when": 1796049985894,
       "tag": "0033_magenta_silvermane",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1796052380019,
+      "tag": "0034_gray_inhumans",
+      "breakpoints": true
     }
   ]
 }

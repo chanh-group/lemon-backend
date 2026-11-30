@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -79,6 +80,12 @@ export class CallController {
     const { id: userId }: AuthUser = getAuthUser(req);
     const data = await this.service.getCallById(userId, id);
     return ok(data);
+  }
+
+  @Delete(":id/history")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async hideCallHistory(@Req() req: { user?: unknown }, @Param("id", ParseUUIDPipe) id: string) {
+    await this.service.hideCallHistory(getAuthUser(req).id, id);
   }
 
   @Post(":id/accept")
