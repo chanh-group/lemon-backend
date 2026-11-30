@@ -908,7 +908,9 @@ export class ConversationPgRepository implements ConversationRepository {
   }
 
   async getMessageRecipientUserIds(conversationId: string, messageId: string): Promise<string[]> {
-    const boundaryVisible = messageVisibleToParticipant(sql`m.conversation_id = ${conversationId}`);
+    const boundaryVisible = messageVisibleToParticipant(
+      eq(messages.conversationId, conversationId),
+    );
     const hiddenForUser = notExists(
       this.db
         .select({ messageId: messageHiddenForUsers.messageId })
