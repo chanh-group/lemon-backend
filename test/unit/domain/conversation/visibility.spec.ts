@@ -11,6 +11,7 @@ describe("messageVisibleToParticipant", () => {
 
     expect(rendered.sql).toContain('"history_boundary_message_id" IS NOT NULL');
     expect(rendered.sql).toContain("ROW(");
+    expect(rendered.sql).not.toContain("date_trunc");
     expect(rendered.sql).toContain('"history_boundary_was_empty" = true');
     expect(rendered.sql).toContain('"history_boundary_was_empty" = false');
     expect(rendered.sql).toContain('"joined_at"');

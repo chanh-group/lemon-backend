@@ -90,6 +90,120 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
     delete process.env["MESSAGE_SHARED_KEYS_VERIFIED"];
   });
 
+  it("enforces microsecond boundaries and cursors for live messages and tombstones", async () => {
+    const groupId = uuidv7();
+    const ids = [uuidv7(), uuidv7(), uuidv7()].sort();
+    const [afterId, boundaryId, beforeId] = ids;
+    await db
+      .insert(conversations)
+      .values({ id: groupId, kind: "GROUP", title: "Precision", creatorId: senderId });
+    try {
+      await db.insert(conversationParticipants).values([
+        { conversationId: groupId, userId: senderId, role: "ADMIN", historyBoundaryWasEmpty: true },
+        {
+          conversationId: groupId,
+          userId: memberId,
+          historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+          historyBoundaryWasEmpty: false,
+        },
+      ]);
+      await db.insert(messages).values([
+        {
+          id: beforeId,
+          conversationId: groupId,
+          senderId,
+          body: "before",
+          createdAt: sql`'2026-01-01 00:00:00.000100+00'::timestamptz`,
+        },
+        {
+          id: boundaryId,
+          conversationId: groupId,
+          senderId,
+          body: "boundary",
+          createdAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+        },
+        {
+          id: afterId,
+          conversationId: groupId,
+          senderId,
+          body: "after",
+          createdAt: sql`'2026-01-01 00:00:00.000900+00'::timestamptz`,
+        },
+      ]);
+      expect((await messageRepo.findTimeline(groupId, memberId)).items.map((m) => m.id)).toEqual([
+        afterId,
+      ]);
+      expect(await conversationRepo.canAccessMessage(groupId, memberId, beforeId!)).toBe(false);
+      await expect(
+        conversationRepo.updateLastRead(groupId, memberId, beforeId!),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      await conversationRepo.updateLastRead(groupId, memberId, afterId!);
+      expect(await conversationRepo.countUnread(groupId, memberId)).toBe(0);
+      await messageRepo.softDelete(afterId!, senderId);
+      expect((await messageRepo.findTimeline(groupId, memberId)).items.map((m) => m.id)).toEqual([
+        afterId,
+      ]);
+      expect((await messageRepo.findTimeline(groupId, memberId, afterId)).items).toEqual([]);
+    } finally {
+      await db.delete(conversations).where(eq(conversations.id, groupId));
+    }
+  });
+
+  it("shares only the authorized source attachment when copy-on-forward is disabled", async () => {
+    const attachment = {
+      bucket: "test-bucket",
+      objectKey: `forward/${uuidv7()}`,
+      kind: "FILE" as const,
+      fileName: "x.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+    };
+    const source = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId,
+      kind: "FILE",
+      attachments: [attachment],
+    });
+    process.env["MESSAGE_COPY_ON_FORWARD_ENABLED"] = "false";
+    try {
+      const forwarded = await messageRepo.createMessageWithConversationUpdate({
+        conversationId,
+        senderId,
+        kind: "FILE",
+        isForwarded: true,
+        forwardSourceMessageId: source.message.id,
+        attachments: [attachment],
+      });
+      expect(forwarded.message.attachments?.[0]?.objectKey).toBe(attachment.objectKey);
+      const unrelated = await messageRepo.createMessageWithConversationUpdate({
+        conversationId,
+        senderId,
+        body: "unrelated",
+      });
+      await expect(
+        messageRepo.createMessageWithConversationUpdate({
+          conversationId,
+          senderId,
+          kind: "FILE",
+          isForwarded: true,
+          forwardSourceMessageId: unrelated.message.id,
+          attachments: [attachment],
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_OBJECT_KEY" });
+      await expect(
+        messageRepo.createMessageWithConversationUpdate({
+          conversationId,
+          senderId,
+          kind: "FILE",
+          attachments: [attachment],
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_OBJECT_KEY" });
+    } finally {
+      process.env["MESSAGE_COPY_ON_FORWARD_ENABLED"] = "true";
+    }
+  });
+
   it("keeps a minimal tombstone, preserves per-user hiding and group boundary", async () => {
     const firstClientMsgId = uuidv7();
     const first = await messageRepo.createMessageWithConversationUpdate({

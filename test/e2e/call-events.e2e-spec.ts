@@ -193,6 +193,28 @@ describe.skipIf(!localTestDatabase)("call timeline events on isolated PostgreSQL
     expect(await callRepo.findById(privateCallId)).not.toBeNull();
   });
 
+  it("does not use a call card as the fallback inbox preview", async () => {
+    const latest = await messageRepo.createMessageWithConversationUpdate({
+      conversationId,
+      senderId: callerId,
+      body: "Latest visible message",
+    });
+    await messageRepo.hideForUser(latest.message.id, calleeId);
+    const inbox = await conversationRepo.findById(conversationId, calleeId);
+    expect(inbox?.lastMessagePreview).toBe("Older message");
+    expect(inbox?.lastMessageSenderId).toBe(callerId);
+    expect(inbox?.lastMessageAt).toEqual(oldMessageAt);
+    await db.delete(messages).where(eq(messages.id, latest.message.id));
+    await db
+      .update(conversations)
+      .set({
+        lastMessageId: olderMessageId,
+        lastMessageAt: oldMessageAt,
+        lastMessagePreview: "Older message",
+      })
+      .where(eq(conversations.id, conversationId));
+  });
+
   it("backfills a legacy terminal call once without moving the inbox or adding unread", async () => {
     const legacyCallId = uuidv7();
     const endedAt = new Date();

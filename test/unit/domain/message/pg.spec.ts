@@ -1062,9 +1062,7 @@ describe("MessagePgRepository.hideForUser", () => {
       code: "MESSAGE_NOT_FOUND",
     });
     const eligible = render(txExecuteMock.mock.calls[0][0]);
-    expect(eligible.sql).toContain(
-      "ROW(date_trunc('milliseconds', record.created_at), record.id) >",
-    );
+    expect(eligible.sql).toContain("ROW(record.created_at, record.id) >");
     expect(eligible.params).toContain(messageId);
     expect(eligible.params).toContain(boundaryId);
   });

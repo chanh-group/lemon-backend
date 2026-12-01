@@ -74,7 +74,7 @@ function visibilityScope(userId: string): VisibilityScope {
     joinedAt,
     hiddenBoundary: sql`(${boundaryId} IS NOT NULL
       AND (${boundaryAt} IS NULL
-        OR NOT (ROW(date_trunc('milliseconds', ${conversations.lastMessageAt}), ${conversations.lastMessageId}) > ROW(date_trunc('milliseconds', ${boundaryAt}), ${boundaryId})))
+        OR NOT (ROW(${conversations.lastMessageAt}, ${conversations.lastMessageId}) > ROW(${boundaryAt}, ${boundaryId})))
       OR (${boundaryId} IS NULL
         AND ${wasEmpty} = false
         AND ${conversations.lastMessageAt} IS NOT NULL
@@ -84,9 +84,10 @@ function visibilityScope(userId: string): VisibilityScope {
       WHERE h.message_id = ${conversations.lastMessageId} AND h.user_id = ${userId}::uuid
     )`,
     eligibleMessageIds: sql`m.conversation_id = ${conversations.id}
+      AND m.kind <> 'CALL'
       AND (
         (${boundaryId} IS NOT NULL AND ${boundaryAt} IS NOT NULL
-          AND ROW(date_trunc('milliseconds', m.created_at), m.id) > ROW(date_trunc('milliseconds', ${boundaryAt}), ${boundaryId}))
+          AND ROW(m.created_at, m.id) > ROW(${boundaryAt}, ${boundaryId}))
         OR (${boundaryId} IS NULL AND ${wasEmpty} = true)
         OR (${boundaryId} IS NULL AND ${wasEmpty} = false AND m.created_at > ${joinedAt})
       )
@@ -95,7 +96,7 @@ function visibilityScope(userId: string): VisibilityScope {
     eligibleTombstoneIds: sql`t.conversation_id = ${conversations.id}
       AND (
         (${boundaryId} IS NOT NULL AND ${boundaryAt} IS NOT NULL
-          AND ROW(date_trunc('milliseconds', t.created_at), t.id) > ROW(date_trunc('milliseconds', ${boundaryAt}), ${boundaryId}))
+          AND ROW(t.created_at, t.id) > ROW(${boundaryAt}, ${boundaryId}))
         OR (${boundaryId} IS NULL AND ${wasEmpty} = true)
         OR (${boundaryId} IS NULL AND ${wasEmpty} = false AND t.created_at > ${joinedAt})
       )
@@ -400,6 +401,13 @@ export class ConversationPgRepository implements ConversationRepository {
         boundaryAt = latestAt ? (latestAt instanceof Date ? latestAt : new Date(latestAt)) : null;
       }
       const boundaryWasEmpty = !boundaryId;
+      const exactBoundaryAt = boundaryId
+        ? sql`COALESCE(
+        (SELECT created_at FROM messages WHERE id = ${boundaryId}::uuid AND conversation_id = ${conversationId}::uuid),
+        (SELECT created_at FROM message_tombstones WHERE id = ${boundaryId}::uuid AND conversation_id = ${conversationId}::uuid),
+        ${boundaryAt}::timestamptz
+      )`
+        : null;
 
       await tx
         .insert(conversationParticipants)
@@ -409,7 +417,7 @@ export class ConversationPgRepository implements ConversationRepository {
             userId,
             role: "MEMBER" as const,
             historyBoundaryMessageId: boundaryId,
-            historyBoundaryCreatedAt: boundaryAt,
+            historyBoundaryCreatedAt: exactBoundaryAt,
             historyBoundaryWasEmpty: boundaryWasEmpty,
             joinGeneration: 1n,
           })),
@@ -421,10 +429,10 @@ export class ConversationPgRepository implements ConversationRepository {
             joinedAt: sql`clock_timestamp()`,
             leftAt: null,
             lastReadMessageId: boundaryId,
-            lastReadMessageCreatedAt: boundaryAt,
+            lastReadMessageCreatedAt: exactBoundaryAt,
             lastReadAt: sql`clock_timestamp()`,
             historyBoundaryMessageId: boundaryId,
-            historyBoundaryCreatedAt: boundaryAt,
+            historyBoundaryCreatedAt: exactBoundaryAt,
             historyBoundaryWasEmpty: boundaryWasEmpty,
             joinGeneration: sql`${conversationParticipants.joinGeneration} + 1`,
           },
@@ -1382,11 +1390,15 @@ export class ConversationPgRepository implements ConversationRepository {
       const [participant] = await tx
         .select({
           lastReadMessageId: conversationParticipants.lastReadMessageId,
-          lastReadMessageCreatedAt: conversationParticipants.lastReadMessageCreatedAt,
+          lastReadMessageCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.lastReadMessageCreatedAt}::text`,
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
-          historyBoundaryCreatedAt: conversationParticipants.historyBoundaryCreatedAt,
+          historyBoundaryCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
           historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
-          joinedAt: conversationParticipants.joinedAt,
+          joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
         })
         .from(conversationParticipants)
         .where(
@@ -1401,7 +1413,7 @@ export class ConversationPgRepository implements ConversationRepository {
       if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
       const [liveMessage] = await tx
-        .select({ id: messages.id, createdAt: messages.createdAt })
+        .select({ id: messages.id, createdAt: sql<string>`${messages.createdAt}::text` })
         .from(messages)
         .where(
           and(
@@ -1426,7 +1438,10 @@ export class ConversationPgRepository implements ConversationRepository {
       let message = liveMessage;
       if (!message) {
         const [tombstone] = await tx
-          .select({ id: messageTombstones.id, createdAt: messageTombstones.createdAt })
+          .select({
+            id: messageTombstones.id,
+            createdAt: sql<string>`${messageTombstones.createdAt}::text`,
+          })
           .from(messageTombstones)
           .where(
             and(
@@ -1458,7 +1473,7 @@ export class ConversationPgRepository implements ConversationRepository {
         participant.historyBoundaryMessageId &&
         participant.historyBoundaryCreatedAt &&
         (message.createdAt < participant.historyBoundaryCreatedAt ||
-          (message.createdAt.getTime() === participant.historyBoundaryCreatedAt.getTime() &&
+          (message.createdAt === participant.historyBoundaryCreatedAt &&
             message.id <= participant.historyBoundaryMessageId))
       ) {
         throw new BusinessError("BAD_REQUEST");
@@ -1476,7 +1491,7 @@ export class ConversationPgRepository implements ConversationRepository {
         participant.lastReadMessageId &&
         participant.lastReadMessageCreatedAt &&
         (message.createdAt < participant.lastReadMessageCreatedAt ||
-          (message.createdAt.getTime() === participant.lastReadMessageCreatedAt.getTime() &&
+          (message.createdAt === participant.lastReadMessageCreatedAt &&
             message.id <= participant.lastReadMessageId))
       ) {
         return;
@@ -1486,7 +1501,7 @@ export class ConversationPgRepository implements ConversationRepository {
         .update(conversationParticipants)
         .set({
           lastReadMessageId: messageId,
-          lastReadMessageCreatedAt: message.createdAt,
+          lastReadMessageCreatedAt: sql`${message.createdAt}::timestamptz`,
           lastReadAt: sql`now()`,
         })
         .where(
@@ -1528,9 +1543,9 @@ export class ConversationPgRepository implements ConversationRepository {
               // the ROW tie-break below keeps the counted rows byte-identical (>= because
               // rows sharing the last read's created_at but with a greater id still count).
               sql`${conversationParticipants.lastReadMessageCreatedAt} IS NOT NULL`,
-              sql`${messages.createdAt} >= date_trunc('milliseconds', ${conversationParticipants.lastReadMessageCreatedAt})`,
-              sql`ROW(date_trunc('milliseconds', ${messages.createdAt}), ${messages.id}) > ROW(
-                date_trunc('milliseconds', ${conversationParticipants.lastReadMessageCreatedAt}),
+              sql`${messages.createdAt} >= ${conversationParticipants.lastReadMessageCreatedAt}`,
+              sql`ROW(${messages.createdAt}, ${messages.id}) > ROW(
+                ${conversationParticipants.lastReadMessageCreatedAt},
                 ${conversationParticipants.lastReadMessageId}
               )`,
             ),
@@ -1577,9 +1592,9 @@ export class ConversationPgRepository implements ConversationRepository {
               // the ROW tie-break below keeps the counted rows byte-identical (>= because
               // rows sharing the last read's created_at but with a greater id still count).
               sql`${conversationParticipants.lastReadMessageCreatedAt} IS NOT NULL`,
-              sql`${messages.createdAt} >= date_trunc('milliseconds', ${conversationParticipants.lastReadMessageCreatedAt})`,
-              sql`ROW(date_trunc('milliseconds', ${messages.createdAt}), ${messages.id}) > ROW(
-                date_trunc('milliseconds', ${conversationParticipants.lastReadMessageCreatedAt}),
+              sql`${messages.createdAt} >= ${conversationParticipants.lastReadMessageCreatedAt}`,
+              sql`ROW(${messages.createdAt}, ${messages.id}) > ROW(
+                ${conversationParticipants.lastReadMessageCreatedAt},
                 ${conversationParticipants.lastReadMessageId}
               )`,
             ),

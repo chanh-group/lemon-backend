@@ -309,7 +309,25 @@ export class MessagePgRepository implements MessageRepository {
               ),
             )
             .limit(1);
-          if (existingObjectReference) throw new BusinessError("INVALID_OBJECT_KEY");
+          if (existingObjectReference) {
+            if (
+              !messageData.forwardSourceMessageId ||
+              get_env("MESSAGE_COPY_ON_FORWARD_ENABLED", "false") === "true"
+            )
+              throw new BusinessError("INVALID_OBJECT_KEY");
+            const sourceAttachments = await tx
+              .select({ objectKey: messageAttachments.objectKey })
+              .from(messageAttachments)
+              .where(
+                and(
+                  eq(messageAttachments.messageId, messageData.forwardSourceMessageId),
+                  eq(messageAttachments.bucket, bucket),
+                  inArray(messageAttachments.objectKey, keys),
+                ),
+              );
+            if (sourceAttachments.length !== keys.length)
+              throw new BusinessError("INVALID_OBJECT_KEY");
+          }
           const candidates = await tx
             .select({ purpose: messageCleanupJobs.purpose, status: messageCleanupJobs.status })
             .from(messageCleanupJobs)
@@ -358,16 +376,17 @@ export class MessagePgRepository implements MessageRepository {
 
         // 2. Atomically update parent conversation inbox fields
         const preview = toConversationPreview(newMsg.kind, newMsg.body);
+        const newMessageAt = sql`(SELECT created_at FROM messages WHERE id = ${newMsg.id}::uuid)`;
         const isLatest = sql`(${conversations.lastMessageAt} IS NULL
-          OR ${conversations.lastMessageAt} < ${newMsg.createdAt}
-          OR (${conversations.lastMessageAt} = ${newMsg.createdAt}
+          OR ${conversations.lastMessageAt} < ${newMessageAt}
+          OR (${conversations.lastMessageAt} = ${newMessageAt}
             AND ${conversations.lastMessageId} < ${newMsg.id}::uuid))`;
         await tx
           .update(conversations)
           .set({
             unreadRevision: sql`${conversations.unreadRevision} + 1`,
             lastMessageId: sql`CASE WHEN ${isLatest} THEN ${newMsg.id}::uuid ELSE ${conversations.lastMessageId} END`,
-            lastMessageAt: sql`CASE WHEN ${isLatest} THEN ${newMsg.createdAt}::timestamptz ELSE ${conversations.lastMessageAt} END`,
+            lastMessageAt: sql`CASE WHEN ${isLatest} THEN ${newMessageAt} ELSE ${conversations.lastMessageAt} END`,
             lastMessagePreview: sql`CASE WHEN ${isLatest} THEN ${preview} ELSE ${conversations.lastMessagePreview} END`,
             updatedAt: sql`CASE WHEN ${isLatest} THEN now() ELSE ${conversations.updatedAt} END`,
           })
@@ -443,7 +462,7 @@ export class MessagePgRepository implements MessageRepository {
         WHERE m.conversation_id = ${conversationId}::uuid
           AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = m.id AND h.user_id = ${viewerId}::uuid)
           AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
-               AND ROW(date_trunc('milliseconds', m.created_at), m.id) > ROW(date_trunc('milliseconds', cp.history_boundary_created_at), cp.history_boundary_message_id))
+               AND ROW(m.created_at, m.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND m.created_at > cp.joined_at))
         UNION ALL
@@ -453,7 +472,7 @@ export class MessagePgRepository implements MessageRepository {
         WHERE t.conversation_id = ${conversationId}::uuid
           AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = t.id AND h.user_id = ${viewerId}::uuid)
           AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
-               AND ROW(date_trunc('milliseconds', t.created_at), t.id) > ROW(date_trunc('milliseconds', cp.history_boundary_created_at), cp.history_boundary_message_id))
+               AND ROW(t.created_at, t.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND t.created_at > cp.joined_at))
       ) feed WHERE true ${beforeClause} ${afterClause}
@@ -586,9 +605,11 @@ export class MessagePgRepository implements MessageRepository {
       const [participant] = await tx
         .select({
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
-          historyBoundaryCreatedAt: conversationParticipants.historyBoundaryCreatedAt,
+          historyBoundaryCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
           historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
-          joinedAt: conversationParticipants.joinedAt,
+          joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
         })
         .from(conversationParticipants)
         .where(
@@ -606,8 +627,8 @@ export class MessagePgRepository implements MessageRepository {
       // Do not exclude an existing hidden row: DELETE /for-me is idempotent.
       const boundary = participant.historyBoundaryMessageId
         ? sql`${participant.historyBoundaryCreatedAt}::timestamptz IS NOT NULL
-             AND ROW(date_trunc('milliseconds', record.created_at), record.id) >
-               ROW(date_trunc('milliseconds', ${participant.historyBoundaryCreatedAt}::timestamptz), ${participant.historyBoundaryMessageId}::uuid)`
+             AND ROW(record.created_at, record.id) >
+               ROW(${participant.historyBoundaryCreatedAt}::timestamptz, ${participant.historyBoundaryMessageId}::uuid)`
         : participant.historyBoundaryWasEmpty
           ? sql`true`
           : sql`record.created_at > ${participant.joinedAt}`;
@@ -1174,7 +1195,7 @@ export class MessagePgRepository implements MessageRepository {
             kind: row.kind,
             clientMsgId: row.clientMsgId,
             contentCategory: revokedCategory(row.kind, byMessage.get(row.id) ?? []),
-            createdAt: row.createdAt,
+            createdAt: sql`(SELECT created_at FROM messages WHERE id = ${row.id}::uuid)`,
             deletedAt: row.deletedAt!,
           })),
         )
@@ -1313,7 +1334,7 @@ export class MessagePgRepository implements MessageRepository {
           kind: message.kind,
           clientMsgId: message.clientMsgId,
           contentCategory: revokedCategory(message.kind, attachments),
-          createdAt: message.createdAt,
+          createdAt: sql`(SELECT created_at FROM messages WHERE id = ${message.id}::uuid)`,
           deletedAt: revokedAt,
         })
         .onConflictDoNothing()

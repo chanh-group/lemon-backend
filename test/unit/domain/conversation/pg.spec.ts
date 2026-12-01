@@ -760,9 +760,7 @@ describe("ConversationPgRepository.countUnread", () => {
     expect(where.sql).toContain('"messages"."sender_id" <>');
     expect(where.sql).toContain('"conversation_participants"."last_read_message_id" is null');
     expect(where.sql).toContain('"messages"."created_at" >=');
-    expect(where.sql).toContain(
-      'ROW(date_trunc(\'milliseconds\', "messages"."created_at"), "messages"."id") > ROW(',
-    );
+    expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
     expect(where.sql).toContain('"history_boundary_message_id" IS NULL');
     expect(where.sql).toContain('"conversation_participants"."last_read_message_created_at"');
     expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
@@ -808,9 +806,7 @@ describe("ConversationPgRepository.countUnreadByConversationIds", () => {
     const where = render(whereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"messages"."conversation_id" in');
     expect(where.sql).toContain('"messages"."created_at" >=');
-    expect(where.sql).toContain(
-      'ROW(date_trunc(\'milliseconds\', "messages"."created_at"), "messages"."id") > ROW(',
-    );
+    expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
     expect(where.sql).toContain("NOT EXISTS (SELECT 1 FROM message_hidden_for_users h");
     expect(where.sql).toContain('"messages"."kind" <>');
     expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
@@ -1239,7 +1235,7 @@ describe("ConversationPgRepository.addGroupMembers", () => {
         userId: userCId,
         role: "MEMBER",
         historyBoundaryMessageId: msgId,
-        historyBoundaryCreatedAt: lastAt,
+        historyBoundaryCreatedAt: expect.anything(),
         historyBoundaryWasEmpty: false,
         joinGeneration: 1n,
       },
@@ -2323,7 +2319,7 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     expect(updateMock).toHaveBeenCalledWith(conversationParticipants);
     expect(setMock).toHaveBeenCalledWith({
       lastReadMessageId: msgId,
-      lastReadMessageCreatedAt: t3,
+      lastReadMessageCreatedAt: expect.anything(),
       lastReadAt: expect.anything(),
     });
     const where = render(txSelect.whereMock.mock.calls[4][0]);
@@ -2437,6 +2433,27 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     expect(updateMock).not.toHaveBeenCalled();
   });
 
+  it("uses microseconds rather than UUID order for read boundaries and cursors", async () => {
+    const { db, txSelect, updateMock, setMock } = makeTxDb();
+    txSelect.limitMock
+      .mockResolvedValueOnce([
+        {
+          lastReadMessageId: "ffffffff-ffff-7fff-8fff-ffffffffffff",
+          lastReadMessageCreatedAt: "2026-01-01 00:00:00.000500+00",
+          historyBoundaryMessageId: "ffffffff-ffff-7fff-8fff-ffffffffffff",
+          historyBoundaryCreatedAt: "2026-01-01 00:00:00.000500+00",
+          historyBoundaryWasEmpty: false,
+        },
+      ])
+      .mockResolvedValueOnce([{ id: msgId, createdAt: "2026-01-01 00:00:00.000900+00" }]);
+    await new ConversationPgRepository(db).updateLastRead(convRow.id, userAId, msgId);
+    expect(updateMock).toHaveBeenCalled();
+    const values = setMock.mock.calls[0][0] as { lastReadMessageCreatedAt: SQL };
+    expect(render(values.lastReadMessageCreatedAt).params).toEqual([
+      "2026-01-01 00:00:00.000900+00",
+    ]);
+  });
+
   it("advances the marker past an older last read while respecting the boundary", async () => {
     const { db, txSelect, updateMock, setMock, updateWhereMock } = makeTxDb();
     txSelect.limitMock
@@ -2458,7 +2475,7 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
     expect(updateMock).toHaveBeenCalledWith(conversationParticipants);
     expect(setMock).toHaveBeenCalledWith({
       lastReadMessageId: msgId,
-      lastReadMessageCreatedAt: t3,
+      lastReadMessageCreatedAt: expect.anything(),
       lastReadAt: expect.anything(),
     });
     const values = setMock.mock.calls[0][0] as { lastReadAt: SQL };

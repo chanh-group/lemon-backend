@@ -21,7 +21,7 @@ export function messageVisibleToParticipant(
     (${conversationParticipants.historyBoundaryMessageId} IS NOT NULL
       AND ${conversationParticipants.historyBoundaryCreatedAt} IS NOT NULL
       AND ${conversationFilter}
-      AND ROW(date_trunc('milliseconds', ${row.createdAt}), ${row.id}) > ROW(date_trunc('milliseconds', ${conversationParticipants.historyBoundaryCreatedAt}), ${conversationParticipants.historyBoundaryMessageId}))
+      AND ROW(${row.createdAt}, ${row.id}) > ROW(${conversationParticipants.historyBoundaryCreatedAt}, ${conversationParticipants.historyBoundaryMessageId}))
     OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = true)
     OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = false AND ${row.createdAt} > ${conversationParticipants.joinedAt})
   )`;
