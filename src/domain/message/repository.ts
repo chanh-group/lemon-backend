@@ -1,10 +1,18 @@
 import type { StoryPreview } from "../story/types.js";
-import type { Message, MessageAttachment, MessageKind, MessageReaction } from "./schema.js";
+import type {
+  Message,
+  MessageAttachment,
+  MessageCleanupJob,
+  MessageKind,
+  MessageReaction,
+} from "./schema.js";
+import type { Call } from "../call/schema.js";
 import type { MessageReactionSummary } from "./dto/response.js";
 
 export type MessageWithAttachments = Message & {
   attachments?: MessageAttachment[];
   reactions?: MessageReaction[];
+  call?: MessageResponseSource["call"];
 };
 
 /** Attachment columns consumed by the response mapper (no bucket/checksum/createdAt). */
@@ -45,12 +53,26 @@ export type ReplyTargetMessage = Pick<
   "id" | "senderId" | "kind" | "body" | "deletedAt" | "storyPreview"
 > & {
   attachments?: ReplyAttachmentSource[];
+  contentCategory?: "MESSAGE" | "ATTACHMENT" | "VOICE" | "STORY" | "UNKNOWN";
 };
 
 /** Message row plus the projected extras consumed by the response mapper. */
 export type MessageResponseSource = Message & {
   attachments?: AttachmentResponseSource[];
   reactions?: ReactionResponseSource[];
+  call?: Pick<
+    Call,
+    | "id"
+    | "callerId"
+    | "calleeId"
+    | "media"
+    | "status"
+    | "startedAt"
+    | "answeredAt"
+    | "endedAt"
+    | "endReason"
+    | "durationSecs"
+  >;
 };
 
 export interface AttachmentInsertData {
@@ -87,7 +109,7 @@ export interface MessageRepository {
     conversationId: string;
     senderId: string;
     body?: string | null;
-    kind?: MessageKind;
+    kind?: Exclude<MessageKind, "CALL">;
     clientMsgId?: string | null;
     replyToId?: string | null;
     requiredFriendship?: { userAId: string; userBId: string };
@@ -95,6 +117,7 @@ export interface MessageRepository {
     storyPreview?: StoryPreview | null;
     attachments?: AttachmentInsertData[];
     isForwarded?: boolean;
+    forwardSourceMessageId?: string;
   }): Promise<CreatedMessageResult>;
   findTimeline(
     conversationId: string,
@@ -124,6 +147,31 @@ export interface MessageRepository {
     body: string,
   ): Promise<MessageWithAttachments | null>;
   softDelete(messageId: string, senderId: string): Promise<MessageWithAttachments | null>;
+  queueCleanupCandidates(bucket: string, objectKeys: string[]): Promise<void>;
+  claimCleanupJobs(limit: number): Promise<MessageCleanupJob[]>;
+  hasLiveObjectReference(bucket: string, objectKey: string): Promise<boolean>;
+  finishCleanupJob(id: string): Promise<void>;
+  deferCleanupJob(id: string): Promise<void>;
+  failCleanupJob(id: string, reason: string): Promise<void>;
+  cleanupJobHealth(): Promise<{ pending: number; failed: number; exhausted: number }>;
+  findSharedAttachmentReferences(limit: number): Promise<
+    Array<{
+      id: string;
+      bucket: string;
+      objectKey: string;
+      messageId: string;
+      conversationId: string;
+      senderId: string;
+      sizeBytes: number;
+    }>
+  >;
+  replaceSharedAttachmentKey(
+    id: string,
+    bucket: string,
+    sourceKey: string,
+    destinationKey: string,
+  ): Promise<boolean>;
+  backfillLegacyRevocations(limit: number): Promise<number>;
   reactMessage(
     userId: string,
     messageId: string,

@@ -1,10 +1,14 @@
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
+import { get_env } from "../../helpers/index.js";
+import { S3_PRESIGN_TTL_SECS } from "../../utils/cache/constants.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../../utils/errors/pg.js";
 import { conversations, conversationParticipants } from "../conversation/schema.js";
+import { messageVisibleToParticipant } from "../conversation/visibility.js";
+import { calls } from "../call/schema.js";
 import { users } from "../user/schema.js";
 import { friendships } from "../friend/schema.js";
 import { DEFAULT_MESSAGE_PAGE_SIZE, MAX_MESSAGE_PAGE_SIZE } from "../pagination.constants.js";
@@ -12,6 +16,12 @@ import {
   ATTACHMENT_PREVIEW_TOKEN,
   MESSAGE_PREVIEW_LENGTH,
   MESSAGE_REVOKED_PREVIEW_TOKEN,
+  MESSAGE_CLEANUP_SAFETY_SECS,
+  MESSAGE_CLEANUP_LEASE_SECS,
+  MESSAGE_CLEANUP_MAX_ATTEMPTS,
+  MESSAGE_CLEANUP_REFERENCE_DELAY_SECS,
+  MESSAGE_CLEANUP_RETRY_BASE_SECS,
+  MESSAGE_CLEANUP_RETRY_MAX_SECS,
   STORY_REACTION_PREVIEW_TOKEN,
 } from "./constants.js";
 import type {
@@ -29,13 +39,50 @@ import type { StoryPreview } from "../story/types.js";
 import {
   type Message,
   type MessageAttachment,
+  type MessageTombstone,
+  type MessageCleanupJob,
+  type MessageKind,
   messageAttachments,
+  messageCleanupJobs,
   messageHiddenForUsers,
   messageReactions,
+  messageTombstones,
   messages,
 } from "./schema.js";
 import { groupReactions } from "./dto/mapper.js";
 import type { MessageReactionSummary } from "./dto/response.js";
+
+function revokedMessage(row: MessageTombstone): Message {
+  return {
+    id: row.id,
+    conversationId: row.conversationId,
+    senderId: row.senderId,
+    kind: row.kind,
+    body: null,
+    replyToId: null,
+    storyId: null,
+    callId: null,
+    storyPreview: null,
+    clientMsgId: null,
+    isForwarded: false,
+    editedAt: null,
+    deletedAt: row.deletedAt,
+    createdAt: row.createdAt,
+  };
+}
+
+function revokedCategory(
+  kind: MessageKind,
+  attachments: Array<Pick<MessageAttachment, "kind">>,
+): MessageTombstone["contentCategory"] {
+  if (kind === "STORY_REPLY" || kind === "STORY_REACTION") return "STORY";
+  if (attachments.length > 0) {
+    return attachments.every((attachment) => attachment.kind === "AUDIO") ? "VOICE" : "ATTACHMENT";
+  }
+  if (kind === "AUDIO") return "VOICE";
+  if (["IMAGE", "VIDEO", "FILE"].includes(kind)) return "ATTACHMENT";
+  return kind === "TEXT" ? "MESSAGE" : "UNKNOWN";
+}
 
 /** Transaction handle handed to `db.transaction` callbacks. */
 type DbTx = Parameters<Parameters<DrizzleDb["transaction"]>[0]>[0];
@@ -114,6 +161,7 @@ export class MessagePgRepository implements MessageRepository {
     storyPreview?: StoryPreview | null;
     attachments?: AttachmentInsertData[];
     isForwarded?: boolean;
+    forwardSourceMessageId?: string;
   }): Promise<CreatedMessageResult> {
     try {
       return await this.db.transaction(async (tx) => {
@@ -150,6 +198,58 @@ export class MessagePgRepository implements MessageRepository {
 
           if (relation?.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
           if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
+        }
+
+        if (messageData.clientMsgId) {
+          const [revokedRetry] = await tx
+            .select()
+            .from(messageTombstones)
+            .where(
+              and(
+                eq(messageTombstones.conversationId, messageData.conversationId),
+                eq(messageTombstones.senderId, messageData.senderId),
+                eq(messageTombstones.clientMsgId, messageData.clientMsgId),
+              ),
+            )
+            .limit(1);
+          if (revokedRetry) return { message: revokedMessage(revokedRetry), isNew: false };
+        }
+
+        if (messageData.forwardSourceMessageId) {
+          const [source] = await tx
+            .select({ id: messages.id })
+            .from(messages)
+            .innerJoin(
+              conversationParticipants,
+              and(
+                eq(conversationParticipants.conversationId, messages.conversationId),
+                eq(conversationParticipants.userId, messageData.senderId),
+                isNull(conversationParticipants.leftAt),
+              ),
+            )
+            .where(
+              and(
+                eq(messages.id, messageData.forwardSourceMessageId),
+                isNull(messages.deletedAt),
+                messageVisibleToParticipant(
+                  eq(messages.conversationId, conversationParticipants.conversationId),
+                ),
+                notExists(
+                  tx
+                    .select({ messageId: messageHiddenForUsers.messageId })
+                    .from(messageHiddenForUsers)
+                    .where(
+                      and(
+                        eq(messageHiddenForUsers.messageId, messages.id),
+                        eq(messageHiddenForUsers.userId, messageData.senderId),
+                      ),
+                    ),
+                ),
+              ),
+            )
+            .for("share")
+            .limit(1);
+          if (!source) throw new BusinessError("MESSAGE_REVOKED");
         }
 
         // 1. Insert the message. The partial unique index on clientMsgId
@@ -189,6 +289,61 @@ export class MessagePgRepository implements MessageRepository {
 
         let insertedAttachments: MessageAttachment[] | undefined;
         if (messageData.attachments && messageData.attachments.length > 0) {
+          const keys = messageData.attachments.map((attachment) => attachment.objectKey);
+          const bucket = messageData.attachments[0]!.bucket;
+          if (new Set(keys).size !== keys.length) throw new BusinessError("INVALID_OBJECT_KEY");
+          if (messageData.attachments.some((attachment) => attachment.bucket !== bucket))
+            throw new BusinessError("INVALID_OBJECT_KEY");
+          for (const key of [...new Set(keys)].sort()) {
+            await tx.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtextextended(${bucket + ":" + key}, 0))`,
+            );
+          }
+          const [existingObjectReference] = await tx
+            .select({ id: messageAttachments.id })
+            .from(messageAttachments)
+            .where(
+              and(
+                eq(messageAttachments.bucket, bucket),
+                inArray(messageAttachments.objectKey, keys),
+              ),
+            )
+            .limit(1);
+          if (existingObjectReference) {
+            if (
+              !messageData.forwardSourceMessageId ||
+              get_env("MESSAGE_COPY_ON_FORWARD_ENABLED", "false") === "true"
+            )
+              throw new BusinessError("INVALID_OBJECT_KEY");
+            const sourceAttachments = await tx
+              .select({ objectKey: messageAttachments.objectKey })
+              .from(messageAttachments)
+              .where(
+                and(
+                  eq(messageAttachments.messageId, messageData.forwardSourceMessageId),
+                  eq(messageAttachments.bucket, bucket),
+                  inArray(messageAttachments.objectKey, keys),
+                ),
+              );
+            if (sourceAttachments.length !== keys.length)
+              throw new BusinessError("INVALID_OBJECT_KEY");
+          }
+          const candidates = await tx
+            .select({ purpose: messageCleanupJobs.purpose, status: messageCleanupJobs.status })
+            .from(messageCleanupJobs)
+            .where(
+              and(
+                eq(messageCleanupJobs.bucket, bucket),
+                inArray(messageCleanupJobs.objectKey, keys),
+              ),
+            )
+            .for("update");
+          if (
+            candidates.some(
+              (candidate) => candidate.purpose === "REVOKE" || candidate.status === "PROCESSING",
+            )
+          )
+            throw new BusinessError("INVALID_OBJECT_KEY");
           insertedAttachments = await tx
             .insert(messageAttachments)
             .values(
@@ -207,20 +362,31 @@ export class MessagePgRepository implements MessageRepository {
               })),
             )
             .returning();
+          await tx
+            .update(messageCleanupJobs)
+            .set({ status: "COMPLETE", leaseUntil: null, updatedAt: sql`now()` })
+            .where(
+              and(
+                eq(messageCleanupJobs.bucket, bucket),
+                inArray(messageCleanupJobs.objectKey, keys),
+                eq(messageCleanupJobs.purpose, "ORPHAN"),
+              ),
+            );
         }
 
         // 2. Atomically update parent conversation inbox fields
         const preview = toConversationPreview(newMsg.kind, newMsg.body);
+        const newMessageAt = sql`(SELECT created_at FROM messages WHERE id = ${newMsg.id}::uuid)`;
         const isLatest = sql`(${conversations.lastMessageAt} IS NULL
-          OR ${conversations.lastMessageAt} < ${newMsg.createdAt}
-          OR (${conversations.lastMessageAt} = ${newMsg.createdAt}
+          OR ${conversations.lastMessageAt} < ${newMessageAt}
+          OR (${conversations.lastMessageAt} = ${newMessageAt}
             AND ${conversations.lastMessageId} < ${newMsg.id}::uuid))`;
         await tx
           .update(conversations)
           .set({
             unreadRevision: sql`${conversations.unreadRevision} + 1`,
             lastMessageId: sql`CASE WHEN ${isLatest} THEN ${newMsg.id}::uuid ELSE ${conversations.lastMessageId} END`,
-            lastMessageAt: sql`CASE WHEN ${isLatest} THEN ${newMsg.createdAt}::timestamptz ELSE ${conversations.lastMessageAt} END`,
+            lastMessageAt: sql`CASE WHEN ${isLatest} THEN ${newMessageAt} ELSE ${conversations.lastMessageAt} END`,
             lastMessagePreview: sql`CASE WHEN ${isLatest} THEN ${preview} ELSE ${conversations.lastMessagePreview} END`,
             updatedAt: sql`CASE WHEN ${isLatest} THEN now() ELSE ${conversations.updatedAt} END`,
           })
@@ -258,127 +424,100 @@ export class MessagePgRepository implements MessageRepository {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_MESSAGE_PAGE_SIZE);
 
     if (!viewerId) return { items: [], hasMore: false, authorized: false };
-
-    const [membership] = await this.db
-      .select({ id: conversationParticipants.conversationId })
-      .from(conversationParticipants)
-      .where(
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          eq(conversationParticipants.userId, viewerId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .limit(1);
-    if (!membership) {
-      return { items: [], hasMore: false, authorized: false };
-    }
-
-    const conditions = [
-      eq(messages.conversationId, conversationId),
-      notExists(
-        this.db
-          .select({ messageId: messageHiddenForUsers.messageId })
-          .from(messageHiddenForUsers)
-          .where(
-            and(
-              eq(messageHiddenForUsers.messageId, messages.id),
-              eq(messageHiddenForUsers.userId, viewerId),
-            ),
+    // Keep the membership row stable until the content and attachments have
+    // been loaded. A concurrent removal must not land between the two reads.
+    return this.db.transaction(async (tx) => {
+      const [membership] = await tx
+        .select({ id: conversationParticipants.conversationId })
+        .from(conversationParticipants)
+        .where(
+          and(
+            eq(conversationParticipants.conversationId, conversationId),
+            eq(conversationParticipants.userId, viewerId),
+            isNull(conversationParticipants.leftAt),
           ),
-      ),
-      sql`(
-        (
-          ${conversationParticipants.historyBoundaryMessageId} IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM messages boundary_message
-            WHERE boundary_message.id = ${conversationParticipants.historyBoundaryMessageId}
-              AND boundary_message.conversation_id = ${conversationId}
-          )
-          AND ROW(${messages.createdAt}, ${messages.id}) > (
-            SELECT m.created_at, m.id FROM messages m
-            WHERE m.id = ${conversationParticipants.historyBoundaryMessageId}
-              AND m.conversation_id = ${conversationId}
-          )
         )
-        OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = true)
-        OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = false AND ${messages.createdAt} > ${conversationParticipants.joinedAt})
-      )`,
-    ];
+        .for("share")
+        .limit(1);
+      if (!membership) {
+        return { items: [], hasMore: false, authorized: false };
+      }
 
-    if (cursor) {
-      const cursorCreatedAt = sql`(
-        SELECT m.created_at FROM messages m
-        WHERE m.id = ${cursor} AND m.conversation_id = ${conversationId}
-      )`;
-      conditions.push(
-        or(
-          lt(messages.createdAt, cursorCreatedAt),
-          and(eq(messages.createdAt, cursorCreatedAt), lt(messages.id, cursor)),
-        )!,
-      );
-    }
+      const anchorAt = (id: string) => sql`COALESCE(
+      (SELECT created_at FROM messages WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid),
+      (SELECT created_at FROM message_tombstones WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid)
+    )`;
+      const beforeClause = cursor
+        ? sql`AND ROW(feed.created_at, feed.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
+        : sql``;
+      const afterClause = after
+        ? sql`AND ROW(feed.created_at, feed.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
+        : sql``;
+      const order = after ? sql`ASC` : sql`DESC`;
+      const page = await tx.execute<{ id: string; source: "message" | "tombstone" }>(sql`
+      SELECT feed.id, feed.source FROM (
+        SELECT m.id, m.created_at, 'message'::text AS source
+        FROM messages m JOIN conversation_participants cp
+          ON cp.conversation_id = m.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
+        WHERE m.conversation_id = ${conversationId}::uuid
+          AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = m.id AND h.user_id = ${viewerId}::uuid)
+          AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
+               AND ROW(m.created_at, m.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
+            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
+            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND m.created_at > cp.joined_at))
+        UNION ALL
+        SELECT t.id, t.created_at, 'tombstone'::text AS source
+        FROM message_tombstones t JOIN conversation_participants cp
+          ON cp.conversation_id = t.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
+        WHERE t.conversation_id = ${conversationId}::uuid
+          AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = t.id AND h.user_id = ${viewerId}::uuid)
+          AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
+               AND ROW(t.created_at, t.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
+            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
+            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND t.created_at > cp.joined_at))
+      ) feed WHERE true ${beforeClause} ${afterClause}
+      ORDER BY feed.created_at ${order}, feed.id ${order}
+      LIMIT ${queryLimit + 1}
+    `);
+      const pageRows = page.rows;
+      const hasMore = pageRows.length > queryLimit;
+      const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
+      const liveIds = selected.filter((row) => row.source === "message").map((row) => row.id);
+      const tombstoneIds = selected
+        .filter((row) => row.source === "tombstone")
+        .map((row) => row.id);
+      const liveRows = liveIds.length
+        ? await tx.select().from(messages).where(inArray(messages.id, liveIds))
+        : [];
+      const tombstoneRows = tombstoneIds.length
+        ? await tx
+            .select()
+            .from(messageTombstones)
+            .where(inArray(messageTombstones.id, tombstoneIds))
+        : [];
+      const byId = new Map<string, Message>([
+        ...liveRows.map((row) => [row.id, row] as const),
+        ...tombstoneRows.map((row) => [row.id, revokedMessage(row)] as const),
+      ]);
+      const items = selected.flatMap((row) => {
+        const message = byId.get(row.id);
+        return message ? [message] : [];
+      });
+      const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
 
-    if (after) {
-      const afterCreatedAt = sql`(
-        SELECT m.created_at FROM messages m
-        WHERE m.id = ${after} AND m.conversation_id = ${conversationId}
-      )`;
-      conditions.push(
-        or(
-          gt(messages.createdAt, afterCreatedAt),
-          and(eq(messages.createdAt, afterCreatedAt), gt(messages.id, after)),
-        )!,
-      );
-    }
+      if (items.length === 0) {
+        return {
+          items: [],
+          nextCursor,
+          hasMore,
+          authorized: true,
+        };
+      }
 
-    const rows = viewerId
-      ? (
-          await this.db
-            .select({ message: messages })
-            .from(messages)
-            .innerJoin(
-              conversationParticipants,
-              and(
-                eq(conversationParticipants.conversationId, conversationId),
-                eq(conversationParticipants.userId, viewerId),
-                isNull(conversationParticipants.leftAt),
-              ),
-            )
-            .where(and(...conditions))
-            .orderBy(
-              after ? asc(messages.createdAt) : desc(messages.createdAt),
-              after ? asc(messages.id) : desc(messages.id),
-            )
-            .limit(queryLimit + 1)
-        ).map(({ message }) => message)
-      : await this.db
-          .select()
-          .from(messages)
-          .where(and(...conditions))
-          .orderBy(
-            after ? asc(messages.createdAt) : desc(messages.createdAt),
-            after ? asc(messages.id) : desc(messages.id),
-          )
-          .limit(queryLimit + 1);
-
-    const hasMore = rows.length > queryLimit;
-    const items = hasMore ? rows.slice(0, queryLimit) : rows;
-    const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
-
-    if (items.length === 0) {
-      return {
-        items: [],
-        nextCursor,
-        hasMore,
-        authorized: true,
-      };
-    }
-
-    const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
-    if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
-    const [attachmentRows, reactionRows] = await Promise.all([
-      this.db
+      const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
+      if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
+      const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
+      const attachmentRows = await tx
         .select({
           id: messageAttachments.id,
           messageId: messageAttachments.messageId,
@@ -392,43 +531,47 @@ export class MessagePgRepository implements MessageRepository {
           durationMs: messageAttachments.durationMs,
         })
         .from(messageAttachments)
-        .where(inArray(messageAttachments.messageId, messageIds)),
-      this.db
+        .where(inArray(messageAttachments.messageId, messageIds));
+      const reactionRows = await tx
         .select({
           messageId: messageReactions.messageId,
           userId: messageReactions.userId,
           emoji: messageReactions.emoji,
         })
         .from(messageReactions)
-        .where(inArray(messageReactions.messageId, messageIds)),
-    ]);
+        .where(inArray(messageReactions.messageId, messageIds));
+      const callRows =
+        callIds.length > 0 ? await tx.select().from(calls).where(inArray(calls.id, callIds)) : [];
 
-    const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
-    for (const att of attachmentRows) {
-      const list = attachmentsByMessageId.get(att.messageId) ?? [];
-      list.push(att);
-      attachmentsByMessageId.set(att.messageId, list);
-    }
+      const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
+      for (const att of attachmentRows) {
+        const list = attachmentsByMessageId.get(att.messageId) ?? [];
+        list.push(att);
+        attachmentsByMessageId.set(att.messageId, list);
+      }
 
-    const reactionsByMessageId = new Map<string, ReactionResponseSource[]>();
-    for (const r of reactionRows) {
-      const list = reactionsByMessageId.get(r.messageId) ?? [];
-      list.push(r);
-      reactionsByMessageId.set(r.messageId, list);
-    }
+      const reactionsByMessageId = new Map<string, ReactionResponseSource[]>();
+      for (const r of reactionRows) {
+        const list = reactionsByMessageId.get(r.messageId) ?? [];
+        list.push(r);
+        reactionsByMessageId.set(r.messageId, list);
+      }
 
-    const itemsWithAttachments = items.map((m) => ({
-      ...m,
-      attachments: attachmentsByMessageId.get(m.id) ?? [],
-      reactions: reactionsByMessageId.get(m.id) ?? [],
-    }));
+      const callsById = new Map(callRows.map((call) => [call.id, call]));
+      const itemsWithAttachments = items.map((m) => ({
+        ...m,
+        attachments: attachmentsByMessageId.get(m.id) ?? [],
+        reactions: reactionsByMessageId.get(m.id) ?? [],
+        call: m.callId ? callsById.get(m.callId) : undefined,
+      }));
 
-    return {
-      items: itemsWithAttachments,
-      nextCursor,
-      hasMore,
-      authorized: true,
-    };
+      return {
+        items: itemsWithAttachments,
+        nextCursor,
+        hasMore,
+        authorized: true,
+      };
+    });
   }
 
   async hideForUser(
@@ -436,11 +579,20 @@ export class MessagePgRepository implements MessageRepository {
     userId: string,
   ): Promise<{ conversationId: string; inserted: boolean }> {
     return this.db.transaction(async (tx) => {
-      const [message] = await tx
+      const [live] = await tx
         .select({ conversationId: messages.conversationId })
         .from(messages)
         .where(eq(messages.id, messageId))
         .limit(1);
+      // A transaction uses one pg client; do not run concurrent queries on it.
+      const [tombstone] = live
+        ? [undefined]
+        : await tx
+            .select({ conversationId: messageTombstones.conversationId })
+            .from(messageTombstones)
+            .where(eq(messageTombstones.id, messageId))
+            .limit(1);
+      const message = live ?? tombstone;
       if (!message) throw new BusinessError("MESSAGE_NOT_FOUND");
 
       const [conversation] = await tx
@@ -453,7 +605,11 @@ export class MessagePgRepository implements MessageRepository {
       const [participant] = await tx
         .select({
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
-          joinedAt: conversationParticipants.joinedAt,
+          historyBoundaryCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
+          historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
+          joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
         })
         .from(conversationParticipants)
         .where(
@@ -469,24 +625,24 @@ export class MessagePgRepository implements MessageRepository {
 
       // Re-check the message after taking the conversation/participant locks.
       // Do not exclude an existing hidden row: DELETE /for-me is idempotent.
-      const [eligible] = await tx
-        .select({ id: messages.id })
-        .from(messages)
-        .where(
-          and(
-            eq(messages.id, messageId),
-            eq(messages.conversationId, message.conversationId),
-            participant.historyBoundaryMessageId
-              ? sql`ROW(${messages.createdAt}, ${messages.id}) > (
-                SELECT boundary.created_at, boundary.id FROM messages boundary
-                WHERE boundary.id = ${participant.historyBoundaryMessageId}
-                  AND boundary.conversation_id = ${message.conversationId}
-              )`
-              : gt(messages.createdAt, participant.joinedAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      const boundary = participant.historyBoundaryMessageId
+        ? sql`${participant.historyBoundaryCreatedAt}::timestamptz IS NOT NULL
+             AND ROW(record.created_at, record.id) >
+               ROW(${participant.historyBoundaryCreatedAt}::timestamptz, ${participant.historyBoundaryMessageId}::uuid)`
+        : participant.historyBoundaryWasEmpty
+          ? sql`true`
+          : sql`record.created_at > ${participant.joinedAt}`;
+      const [eligible] = live
+        ? await tx
+            .execute<{ id: string }>(sql`SELECT record.id FROM messages record
+            WHERE record.id = ${messageId}::uuid AND record.conversation_id = ${message.conversationId}::uuid
+              AND ${boundary} FOR SHARE`)
+            .then((result) => result.rows)
+        : await tx
+            .execute<{ id: string }>(sql`SELECT record.id FROM message_tombstones record
+            WHERE record.id = ${messageId}::uuid AND record.conversation_id = ${message.conversationId}::uuid
+              AND ${boundary} FOR SHARE`)
+            .then((result) => result.rows);
       if (!eligible) throw new BusinessError("MESSAGE_NOT_FOUND");
 
       const [inserted] = await tx
@@ -510,101 +666,163 @@ export class MessagePgRepository implements MessageRepository {
     viewerId: string,
   ): Promise<ReplyTargetMessage[]> {
     if (messageIds.length === 0 || !viewerId) return [];
-
-    const targetRows = await this.db
-      .select({
-        id: messages.id,
-        senderId: messages.senderId,
-        kind: messages.kind,
-        body: messages.body,
-        deletedAt: messages.deletedAt,
-        storyPreview: messages.storyPreview,
-      })
-      .from(messages)
-      .innerJoin(
-        conversationParticipants,
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          eq(conversationParticipants.userId, viewerId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .where(
-        and(
-          eq(messages.conversationId, conversationId),
-          inArray(messages.id, messageIds),
-          notExists(
-            this.db
-              .select({ messageId: messageHiddenForUsers.messageId })
-              .from(messageHiddenForUsers)
-              .where(
-                and(
-                  eq(messageHiddenForUsers.messageId, messages.id),
-                  eq(messageHiddenForUsers.userId, viewerId),
-                ),
-              ),
+    return this.db.transaction(async (tx) => {
+      const [membership] = await tx
+        .select({ userId: conversationParticipants.userId })
+        .from(conversationParticipants)
+        .where(
+          and(
+            eq(conversationParticipants.conversationId, conversationId),
+            eq(conversationParticipants.userId, viewerId),
+            isNull(conversationParticipants.leftAt),
           ),
-          sql`(
-            (
-              ${conversationParticipants.historyBoundaryMessageId} IS NOT NULL
-              AND EXISTS (
-                SELECT 1 FROM messages boundary_message
-                WHERE boundary_message.id = ${conversationParticipants.historyBoundaryMessageId}
-                  AND boundary_message.conversation_id = ${conversationId}
-              )
-              AND ROW(${messages.createdAt}, ${messages.id}) > (
-                SELECT m.created_at, m.id FROM messages m
-                WHERE m.id = ${conversationParticipants.historyBoundaryMessageId}
-                  AND m.conversation_id = ${conversationId}
-              )
-            )
-            OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = true)
-            OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = false AND ${messages.createdAt} > ${conversationParticipants.joinedAt})
-          )`,
-        ),
-      );
+        )
+        .for("share")
+        .limit(1);
+      if (!membership) return [];
 
-    if (targetRows.length === 0) return [];
+      const targetRows = await tx
+        .select({
+          id: messages.id,
+          senderId: messages.senderId,
+          kind: messages.kind,
+          body: messages.body,
+          deletedAt: messages.deletedAt,
+          storyPreview: messages.storyPreview,
+        })
+        .from(messages)
+        .innerJoin(
+          conversationParticipants,
+          and(
+            eq(conversationParticipants.conversationId, conversationId),
+            eq(conversationParticipants.userId, viewerId),
+            isNull(conversationParticipants.leftAt),
+          ),
+        )
+        .where(
+          and(
+            eq(messages.conversationId, conversationId),
+            inArray(messages.id, messageIds),
+            notExists(
+              tx
+                .select({ messageId: messageHiddenForUsers.messageId })
+                .from(messageHiddenForUsers)
+                .where(
+                  and(
+                    eq(messageHiddenForUsers.messageId, messages.id),
+                    eq(messageHiddenForUsers.userId, viewerId),
+                  ),
+                ),
+            ),
+            messageVisibleToParticipant(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+            ),
+          ),
+        );
 
-    const targetIds = targetRows.map((r) => r.id);
-    const attachmentRows = await this.db
-      .select({
-        id: messageAttachments.id,
-        messageId: messageAttachments.messageId,
-        kind: messageAttachments.kind,
-        objectKey: messageAttachments.objectKey,
-        fileName: messageAttachments.fileName,
-        mimeType: messageAttachments.mimeType,
-        width: messageAttachments.width,
-        height: messageAttachments.height,
-        durationMs: messageAttachments.durationMs,
-      })
-      .from(messageAttachments)
-      .where(inArray(messageAttachments.messageId, targetIds))
-      .orderBy(asc(messageAttachments.createdAt), asc(messageAttachments.id));
+      const tombstoneRows = await tx
+        .select()
+        .from(messageTombstones)
+        .innerJoin(
+          conversationParticipants,
+          and(
+            eq(conversationParticipants.conversationId, conversationId),
+            eq(conversationParticipants.userId, viewerId),
+            isNull(conversationParticipants.leftAt),
+          ),
+        )
+        .where(
+          and(
+            eq(messageTombstones.conversationId, conversationId),
+            inArray(messageTombstones.id, messageIds),
+            notExists(
+              tx
+                .select({ messageId: messageHiddenForUsers.messageId })
+                .from(messageHiddenForUsers)
+                .where(
+                  and(
+                    eq(messageHiddenForUsers.messageId, messageTombstones.id),
+                    eq(messageHiddenForUsers.userId, viewerId),
+                  ),
+                ),
+            ),
+            messageVisibleToParticipant(
+              eq(messageTombstones.conversationId, conversationParticipants.conversationId),
+              { createdAt: sql`${messageTombstones.createdAt}`, id: sql`${messageTombstones.id}` },
+            ),
+          ),
+        );
 
-    const attachmentsByMessageId = new Map<string, ReplyAttachmentSource[]>();
-    for (const att of attachmentRows) {
-      const list = attachmentsByMessageId.get(att.messageId) ?? [];
-      list.push(att);
-      attachmentsByMessageId.set(att.messageId, list);
-    }
+      if (targetRows.length === 0)
+        return tombstoneRows.map(({ message_tombstones: row }) => ({
+          id: row.id,
+          senderId: row.senderId,
+          kind: row.kind,
+          body: null,
+          deletedAt: row.deletedAt,
+          storyPreview: null,
+          contentCategory: row.contentCategory,
+        }));
 
-    return targetRows.map((row) => ({
-      ...row,
-      attachments: attachmentsByMessageId.get(row.id) ?? [],
-    }));
+      const targetIds = targetRows.map((r) => r.id);
+      const attachmentRows = await tx
+        .select({
+          id: messageAttachments.id,
+          messageId: messageAttachments.messageId,
+          kind: messageAttachments.kind,
+          objectKey: messageAttachments.objectKey,
+          fileName: messageAttachments.fileName,
+          mimeType: messageAttachments.mimeType,
+          width: messageAttachments.width,
+          height: messageAttachments.height,
+          durationMs: messageAttachments.durationMs,
+        })
+        .from(messageAttachments)
+        .where(inArray(messageAttachments.messageId, targetIds))
+        .orderBy(asc(messageAttachments.createdAt), asc(messageAttachments.id));
+
+      const attachmentsByMessageId = new Map<string, ReplyAttachmentSource[]>();
+      for (const att of attachmentRows) {
+        const list = attachmentsByMessageId.get(att.messageId) ?? [];
+        list.push(att);
+        attachmentsByMessageId.set(att.messageId, list);
+      }
+
+      return [
+        ...targetRows.map((row) => ({
+          ...row,
+          attachments: attachmentsByMessageId.get(row.id) ?? [],
+        })),
+        ...tombstoneRows.map(({ message_tombstones: row }) => ({
+          id: row.id,
+          senderId: row.senderId,
+          kind: row.kind,
+          body: null,
+          deletedAt: row.deletedAt,
+          storyPreview: null,
+          contentCategory: row.contentCategory,
+        })),
+      ];
+    });
   }
 
   async findById(messageId: string, includeDetails = true): Promise<MessageWithAttachments | null> {
     const [msg] = await this.db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
-    if (!msg) return null;
+    if (!msg) {
+      const [tombstone] = await this.db
+        .select()
+        .from(messageTombstones)
+        .where(eq(messageTombstones.id, messageId))
+        .limit(1);
+      return tombstone ? revokedMessage(tombstone) : null;
+    }
     if (!includeDetails) return msg;
-    const [attachments, reactions] = await Promise.all([
+    const [attachments, reactions, call] = await Promise.all([
       this.db.select().from(messageAttachments).where(eq(messageAttachments.messageId, messageId)),
       this.db.select().from(messageReactions).where(eq(messageReactions.messageId, messageId)),
+      msg.callId ? this.db.select().from(calls).where(eq(calls.id, msg.callId)).limit(1) : [],
     ]);
-    return { ...msg, attachments, reactions };
+    return { ...msg, attachments, reactions, call: call[0] };
   }
 
   async resolveWriteMiss(
@@ -621,26 +839,9 @@ export class MessagePgRepository implements MessageRepository {
           eq(conversationParticipants.conversationId, messages.conversationId),
           eq(conversationParticipants.userId, userId),
           isNull(conversationParticipants.leftAt),
-          sql`(
-            (
-              ${conversationParticipants.historyBoundaryMessageId} IS NOT NULL
-              AND ROW(${messages.createdAt}, ${messages.id}) > (
-              SELECT m.created_at, m.id
-              FROM messages m
-              WHERE m.id = ${conversationParticipants.historyBoundaryMessageId}
-                AND m.conversation_id = ${conversationParticipants.conversationId}
-              )
-            )
-            OR (
-              ${conversationParticipants.historyBoundaryMessageId} IS NULL
-              AND ${conversationParticipants.historyBoundaryWasEmpty} = true
-            )
-            OR (
-              ${conversationParticipants.historyBoundaryMessageId} IS NULL
-              AND ${conversationParticipants.historyBoundaryWasEmpty} = false
-              AND ${messages.createdAt} > ${conversationParticipants.joinedAt}
-            )
-          )`,
+          messageVisibleToParticipant(
+            eq(messages.conversationId, conversationParticipants.conversationId),
+          ),
         ),
       )
       .where(
@@ -692,6 +893,7 @@ export class MessagePgRepository implements MessageRepository {
           and(
             eq(messages.id, messageId),
             eq(messages.senderId, senderId),
+            ne(messages.kind, "CALL"),
             isNull(messages.deletedAt),
           ),
         )
@@ -721,6 +923,14 @@ export class MessagePgRepository implements MessageRepository {
   }
 
   async softDelete(messageId: string, senderId: string): Promise<Message | null> {
+    if (get_env("MESSAGE_HARD_REVOKE_ENABLED", "false") === "true") {
+      if (
+        get_env("MESSAGE_COPY_ON_FORWARD_ENABLED", "false") !== "true" ||
+        get_env("MESSAGE_SHARED_KEYS_VERIFIED", "false") !== "true"
+      )
+        throw new BusinessError("CONFLICT");
+      return this.hardRevoke(messageId, senderId);
+    }
     return await this.db.transaction(async (tx) => {
       const [message] = await tx
         .select({ conversationId: messages.conversationId })
@@ -778,6 +988,399 @@ export class MessagePgRepository implements MessageRepository {
     });
   }
 
+  async queueCleanupCandidates(bucket: string, objectKeys: string[]): Promise<void> {
+    if (objectKeys.length === 0) return;
+    const graceSecs =
+      Number(get_env("S3_PRESIGN_TTL_SECS", String(S3_PRESIGN_TTL_SECS))) +
+      MESSAGE_CLEANUP_SAFETY_SECS;
+    const notBefore = new Date(Date.now() + graceSecs * 1000);
+    await this.db
+      .insert(messageCleanupJobs)
+      .values([...new Set(objectKeys)].map((objectKey) => ({ bucket, objectKey, notBefore })))
+      .onConflictDoNothing();
+  }
+
+  async claimCleanupJobs(limit: number): Promise<MessageCleanupJob[]> {
+    const result = await this.db.execute<MessageCleanupJob>(sql`
+      WITH candidates AS (
+        SELECT id FROM message_cleanup_jobs
+        WHERE ((status IN ('PENDING', 'FAILED') AND not_before <= now())
+          OR (status = 'PROCESSING' AND lease_until < now()))
+          AND attempts < ${MESSAGE_CLEANUP_MAX_ATTEMPTS}
+        ORDER BY not_before, id FOR UPDATE SKIP LOCKED LIMIT ${limit}
+      )
+      UPDATE message_cleanup_jobs job
+      SET status = 'PROCESSING', attempts = attempts + 1,
+          lease_until = now() + ${MESSAGE_CLEANUP_LEASE_SECS} * interval '1 second',
+          updated_at = now()
+      FROM candidates WHERE job.id = candidates.id
+      RETURNING job.id, job.bucket, job.object_key AS "objectKey", job.status,
+        job.attempts, job.not_before AS "notBefore", job.lease_until AS "leaseUntil",
+        job.last_error AS "lastError", job.created_at AS "createdAt", job.updated_at AS "updatedAt"
+    `);
+    return result.rows;
+  }
+
+  async hasLiveObjectReference(bucket: string, objectKey: string): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: messageAttachments.id })
+      .from(messageAttachments)
+      .innerJoin(messages, eq(messages.id, messageAttachments.messageId))
+      .where(
+        and(
+          eq(messageAttachments.bucket, bucket),
+          eq(messageAttachments.objectKey, objectKey),
+          isNull(messages.deletedAt),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  async finishCleanupJob(id: string): Promise<void> {
+    await this.db
+      .update(messageCleanupJobs)
+      .set({ status: "COMPLETE", leaseUntil: null, lastError: null, updatedAt: sql`now()` })
+      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+  }
+
+  async deferCleanupJob(id: string): Promise<void> {
+    await this.db
+      .update(messageCleanupJobs)
+      .set({
+        status: "PENDING",
+        attempts: 0,
+        leaseUntil: null,
+        notBefore: sql`now() + ${MESSAGE_CLEANUP_REFERENCE_DELAY_SECS} * interval '1 second'`,
+        lastError: "OBJECT_STILL_REFERENCED",
+        updatedAt: sql`now()`,
+      })
+      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+  }
+
+  async failCleanupJob(id: string, reason: string): Promise<void> {
+    await this.db
+      .update(messageCleanupJobs)
+      .set({
+        status: "FAILED",
+        leaseUntil: null,
+        notBefore: sql`now() + LEAST(${MESSAGE_CLEANUP_RETRY_MAX_SECS}, ${MESSAGE_CLEANUP_RETRY_BASE_SECS} * power(2, LEAST(${messageCleanupJobs.attempts}, 6))) * interval '1 second'`,
+        lastError: reason.slice(0, 100),
+        updatedAt: sql`now()`,
+      })
+      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+  }
+
+  async cleanupJobHealth(): Promise<{ pending: number; failed: number; exhausted: number }> {
+    const result = await this.db.execute<{
+      pending: number;
+      failed: number;
+      exhausted: number;
+    }>(sql`
+      SELECT
+        count(*) FILTER (WHERE status IN ('PENDING', 'PROCESSING'))::int AS pending,
+        count(*) FILTER (WHERE status = 'FAILED')::int AS failed,
+        count(*) FILTER (WHERE status <> 'COMPLETE' AND attempts >= ${MESSAGE_CLEANUP_MAX_ATTEMPTS})::int AS exhausted
+      FROM message_cleanup_jobs
+    `);
+    return result.rows[0] ?? { pending: 0, failed: 0, exhausted: 0 };
+  }
+
+  async findSharedAttachmentReferences(limit: number): Promise<
+    Array<{
+      id: string;
+      bucket: string;
+      objectKey: string;
+      messageId: string;
+      conversationId: string;
+      senderId: string;
+      sizeBytes: number;
+    }>
+  > {
+    const result = await this.db.execute<{
+      id: string;
+      bucket: string;
+      objectKey: string;
+      messageId: string;
+      conversationId: string;
+      senderId: string;
+      sizeBytes: string;
+    }>(sql`
+      SELECT candidate.* FROM (
+        SELECT a2.bucket, a2.object_key FROM message_attachments a2
+        JOIN messages m2 ON m2.id = a2.message_id AND m2.deleted_at IS NULL
+        GROUP BY a2.bucket, a2.object_key HAVING count(*) > 1
+        ORDER BY a2.bucket, a2.object_key LIMIT ${limit}
+      ) dup CROSS JOIN LATERAL (
+        SELECT a.id, a.bucket, a.object_key AS "objectKey", a.message_id AS "messageId",
+          m.conversation_id AS "conversationId", m.sender_id AS "senderId",
+          a.size_bytes::text AS "sizeBytes"
+        FROM message_attachments a JOIN messages m ON m.id = a.message_id
+        WHERE a.bucket = dup.bucket AND a.object_key = dup.object_key AND m.deleted_at IS NULL
+        ORDER BY a.id DESC LIMIT 1
+      ) candidate
+      ORDER BY candidate.bucket, candidate."objectKey"
+    `);
+    return result.rows.map((row) => ({ ...row, sizeBytes: Number(row.sizeBytes) }));
+  }
+
+  async replaceSharedAttachmentKey(
+    id: string,
+    bucket: string,
+    sourceKey: string,
+    destinationKey: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [candidate] = await tx
+        .select({ status: messageCleanupJobs.status, purpose: messageCleanupJobs.purpose })
+        .from(messageCleanupJobs)
+        .where(
+          and(
+            eq(messageCleanupJobs.bucket, bucket),
+            eq(messageCleanupJobs.objectKey, destinationKey),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      if (!candidate || candidate.status === "PROCESSING" || candidate.purpose !== "ORPHAN")
+        throw new BusinessError("CONFLICT");
+      const updated = await tx.execute<{ id: string }>(sql`
+        UPDATE message_attachments a SET object_key = ${destinationKey}
+        WHERE a.id = ${id}::uuid AND a.bucket = ${bucket} AND a.object_key = ${sourceKey}
+          AND EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.deleted_at IS NULL)
+        RETURNING a.id
+      `);
+      if (updated.rows.length === 0) return false;
+      await tx
+        .update(messageCleanupJobs)
+        .set({ status: "COMPLETE", leaseUntil: null, updatedAt: sql`now()` })
+        .where(
+          and(
+            eq(messageCleanupJobs.bucket, bucket),
+            eq(messageCleanupJobs.objectKey, destinationKey),
+          ),
+        );
+      return true;
+    });
+  }
+
+  async backfillLegacyRevocations(limit: number): Promise<number> {
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(messages)
+        .where(sql`${messages.deletedAt} IS NOT NULL AND ${messages.kind}::text <> 'CALL'`)
+        .orderBy(asc(messages.id))
+        .limit(limit)
+        .for("update", { skipLocked: true });
+      if (rows.length === 0) return 0;
+      const ids = rows.map((row) => row.id);
+      const attachments = await tx
+        .select()
+        .from(messageAttachments)
+        .where(inArray(messageAttachments.messageId, ids));
+      const byMessage = new Map<string, MessageAttachment[]>();
+      for (const attachment of attachments) {
+        const list = byMessage.get(attachment.messageId) ?? [];
+        list.push(attachment);
+        byMessage.set(attachment.messageId, list);
+      }
+      await tx
+        .insert(messageTombstones)
+        .values(
+          rows.map((row) => ({
+            id: row.id,
+            conversationId: row.conversationId,
+            senderId: row.senderId,
+            kind: row.kind,
+            clientMsgId: row.clientMsgId,
+            contentCategory: revokedCategory(row.kind, byMessage.get(row.id) ?? []),
+            createdAt: sql`(SELECT created_at FROM messages WHERE id = ${row.id}::uuid)`,
+            deletedAt: row.deletedAt!,
+          })),
+        )
+        .onConflictDoNothing();
+      if (attachments.length > 0) {
+        const graceSecs =
+          Number(get_env("S3_PRESIGN_TTL_SECS", String(S3_PRESIGN_TTL_SECS))) +
+          MESSAGE_CLEANUP_SAFETY_SECS;
+        const notBefore = new Date(Date.now() + graceSecs * 1000);
+        await tx
+          .insert(messageCleanupJobs)
+          .values([
+            ...new Map(
+              attachments.map((att) => [
+                `${att.bucket}\0${att.objectKey}`,
+                {
+                  bucket: att.bucket,
+                  objectKey: att.objectKey,
+                  purpose: "REVOKE" as const,
+                  notBefore,
+                },
+              ]),
+            ).values(),
+          ])
+          .onConflictDoUpdate({
+            target: [messageCleanupJobs.bucket, messageCleanupJobs.objectKey],
+            set: {
+              purpose: "REVOKE",
+              status: "PENDING",
+              attempts: 0,
+              leaseUntil: null,
+              notBefore,
+              updatedAt: sql`now()`,
+            },
+          });
+      }
+      await tx.delete(messages).where(inArray(messages.id, ids));
+      return rows.length;
+    });
+  }
+
+  private async hardRevoke(messageId: string, senderId: string): Promise<Message | null> {
+    return this.db.transaction(async (tx) => {
+      const [initial] = await tx
+        .select({ conversationId: messages.conversationId })
+        .from(messages)
+        .where(eq(messages.id, messageId))
+        .limit(1);
+      if (!initial) {
+        const [prior] = await tx
+          .select()
+          .from(messageTombstones)
+          .where(and(eq(messageTombstones.id, messageId), eq(messageTombstones.senderId, senderId)))
+          .limit(1);
+        return prior ? revokedMessage(prior) : null;
+      }
+
+      const [conversation] = await tx
+        .select({ id: conversations.id })
+        .from(conversations)
+        .where(and(eq(conversations.id, initial.conversationId), isNull(conversations.deletedAt)))
+        .for("update")
+        .limit(1);
+      if (!conversation) return null;
+      const [participant] = await tx
+        .select({ userId: conversationParticipants.userId })
+        .from(conversationParticipants)
+        .where(
+          and(
+            eq(conversationParticipants.conversationId, initial.conversationId),
+            eq(conversationParticipants.userId, senderId),
+            isNull(conversationParticipants.leftAt),
+          ),
+        )
+        .for("share")
+        .limit(1);
+      if (!participant) return null;
+
+      const [message] = await tx
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.id, messageId),
+            eq(messages.conversationId, initial.conversationId),
+            eq(messages.senderId, senderId),
+            ne(messages.kind, "CALL"),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      if (!message) {
+        const [prior] = await tx
+          .select()
+          .from(messageTombstones)
+          .where(and(eq(messageTombstones.id, messageId), eq(messageTombstones.senderId, senderId)))
+          .limit(1);
+        return prior ? revokedMessage(prior) : null;
+      }
+      const [visible] = await tx
+        .select({ id: messages.id })
+        .from(messages)
+        .innerJoin(
+          conversationParticipants,
+          and(
+            eq(conversationParticipants.conversationId, messages.conversationId),
+            eq(conversationParticipants.userId, senderId),
+            isNull(conversationParticipants.leftAt),
+          ),
+        )
+        .where(
+          and(
+            eq(messages.id, messageId),
+            messageVisibleToParticipant(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+            ),
+          ),
+        )
+        .limit(1);
+      if (!visible) return null;
+      const attachments = await tx
+        .select({
+          bucket: messageAttachments.bucket,
+          objectKey: messageAttachments.objectKey,
+          kind: messageAttachments.kind,
+        })
+        .from(messageAttachments)
+        .where(eq(messageAttachments.messageId, messageId));
+      const revokedAt = message.deletedAt ?? new Date();
+      const [tombstone] = await tx
+        .insert(messageTombstones)
+        .values({
+          id: message.id,
+          conversationId: message.conversationId,
+          senderId: message.senderId,
+          kind: message.kind,
+          clientMsgId: message.clientMsgId,
+          contentCategory: revokedCategory(message.kind, attachments),
+          createdAt: sql`(SELECT created_at FROM messages WHERE id = ${message.id}::uuid)`,
+          deletedAt: revokedAt,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (!tombstone) throw new BusinessError("CONFLICT");
+
+      if (attachments.length > 0) {
+        const graceSecs =
+          Number(get_env("S3_PRESIGN_TTL_SECS", String(S3_PRESIGN_TTL_SECS))) +
+          MESSAGE_CLEANUP_SAFETY_SECS;
+        const notBefore = new Date(Date.now() + graceSecs * 1000);
+        await tx
+          .insert(messageCleanupJobs)
+          .values([
+            ...new Map(
+              attachments.map(({ bucket, objectKey }) => [
+                `${bucket}\0${objectKey}`,
+                { bucket, objectKey, notBefore, purpose: "REVOKE" as const },
+              ]),
+            ).values(),
+          ])
+          .onConflictDoUpdate({
+            target: [messageCleanupJobs.bucket, messageCleanupJobs.objectKey],
+            set: {
+              purpose: "REVOKE",
+              status: "PENDING",
+              attempts: 0,
+              leaseUntil: null,
+              notBefore,
+              updatedAt: sql`now()`,
+            },
+          });
+      }
+      await tx.delete(messages).where(eq(messages.id, message.id));
+      await tx
+        .update(conversations)
+        .set({
+          unreadRevision: sql`${conversations.unreadRevision} + 1`,
+          lastMessagePreview: sql`CASE WHEN ${conversations.lastMessageId} = ${messageId}::uuid THEN ${MESSAGE_REVOKED_PREVIEW_TOKEN} ELSE ${conversations.lastMessagePreview} END`,
+          updatedAt: sql`CASE WHEN ${conversations.lastMessageId} = ${messageId}::uuid THEN now() ELSE ${conversations.updatedAt} END`,
+        })
+        .where(eq(conversations.id, message.conversationId));
+      return revokedMessage(tombstone);
+    });
+  }
+
   async reactMessage(
     userId: string,
     messageId: string,
@@ -789,13 +1392,15 @@ export class MessagePgRepository implements MessageRepository {
           id: messages.id,
           conversationId: messages.conversationId,
           deletedAt: messages.deletedAt,
+          kind: messages.kind,
         })
         .from(messages)
         .where(eq(messages.id, messageId))
         .for("update")
         .limit(1);
 
-      if (!msg || msg.deletedAt) throw new BusinessError("MESSAGE_NOT_FOUND");
+      if (!msg || msg.deletedAt || msg.kind === "CALL")
+        throw new BusinessError("MESSAGE_NOT_FOUND");
 
       const [participant] = await tx
         .select({ userId: conversationParticipants.userId })

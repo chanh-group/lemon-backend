@@ -19,7 +19,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { isUniqueViolation } from "../../utils/errors/pg.js";
-import { messageHiddenForUsers, messages } from "../message/schema.js";
+import { messageHiddenForUsers, messageTombstones, messages } from "../message/schema.js";
 import {
   ATTACHMENT_PREVIEW_TOKEN,
   MESSAGE_PREVIEW_LENGTH,
@@ -53,26 +53,28 @@ const lastSender = alias(users, "last_message_sender");
  */
 interface VisibilityScope {
   boundaryId: SQL;
+  boundaryAt: SQL;
   wasEmpty: SQL;
   joinedAt: SQL;
   hiddenBoundary: SQL;
   hiddenLastMessage: SQL;
   eligibleMessageIds: SQL;
+  eligibleTombstoneIds: SQL;
 }
 
 function visibilityScope(userId: string): VisibilityScope {
   const boundaryId = sql`(SELECT cp.history_boundary_message_id FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.user_id = ${userId}::uuid)`;
+  const boundaryAt = sql`(SELECT cp.history_boundary_created_at FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.user_id = ${userId}::uuid)`;
   const wasEmpty = sql`(SELECT cp.history_boundary_was_empty FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.user_id = ${userId}::uuid)`;
   const joinedAt = sql`(SELECT cp.joined_at FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.user_id = ${userId}::uuid)`;
   return {
     boundaryId,
+    boundaryAt,
     wasEmpty,
     joinedAt,
     hiddenBoundary: sql`(${boundaryId} IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM messages boundary_msg
-        WHERE boundary_msg.id = ${boundaryId}
-          AND boundary_msg.conversation_id = ${conversations.id}
-          AND ROW(${conversations.lastMessageAt}, ${conversations.lastMessageId}) > ROW(boundary_msg.created_at, boundary_msg.id))
+      AND (${boundaryAt} IS NULL
+        OR NOT (ROW(${conversations.lastMessageAt}, ${conversations.lastMessageId}) > ROW(${boundaryAt}, ${boundaryId})))
       OR (${boundaryId} IS NULL
         AND ${wasEmpty} = false
         AND ${conversations.lastMessageAt} IS NOT NULL
@@ -82,22 +84,35 @@ function visibilityScope(userId: string): VisibilityScope {
       WHERE h.message_id = ${conversations.lastMessageId} AND h.user_id = ${userId}::uuid
     )`,
     eligibleMessageIds: sql`m.conversation_id = ${conversations.id}
+      AND m.kind <> 'CALL'
       AND (
-        (${boundaryId} IS NOT NULL AND ROW(m.created_at, m.id) >
-          (SELECT bm.created_at, bm.id FROM messages bm
-            WHERE bm.id = ${boundaryId} AND bm.conversation_id = ${conversations.id}))
+        (${boundaryId} IS NOT NULL AND ${boundaryAt} IS NOT NULL
+          AND ROW(m.created_at, m.id) > ROW(${boundaryAt}, ${boundaryId}))
         OR (${boundaryId} IS NULL AND ${wasEmpty} = true)
         OR (${boundaryId} IS NULL AND ${wasEmpty} = false AND m.created_at > ${joinedAt})
       )
       AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h
         WHERE h.message_id = m.id AND h.user_id = ${userId}::uuid)`,
+    eligibleTombstoneIds: sql`t.conversation_id = ${conversations.id}
+      AND (
+        (${boundaryId} IS NOT NULL AND ${boundaryAt} IS NOT NULL
+          AND ROW(t.created_at, t.id) > ROW(${boundaryAt}, ${boundaryId}))
+        OR (${boundaryId} IS NULL AND ${wasEmpty} = true)
+        OR (${boundaryId} IS NULL AND ${wasEmpty} = false AND t.created_at > ${joinedAt})
+      )
+      AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h
+        WHERE h.message_id = t.id AND h.user_id = ${userId}::uuid)`,
   };
 }
 
 /** The last message the viewer can actually see, used when the stored preview is hidden. */
-function visibleFallback(scope: VisibilityScope, select: SQL): SQL {
-  return sql`(SELECT ${select} FROM messages m WHERE ${scope.eligibleMessageIds}
-    ORDER BY m.created_at DESC, m.id DESC LIMIT 1)`;
+function visibleFallback(scope: VisibilityScope, liveValue: SQL, revokedValue: SQL): SQL {
+  return sql`(SELECT feed.value FROM (
+    SELECT ${liveValue} AS value, m.created_at, m.id FROM messages m WHERE ${scope.eligibleMessageIds}
+    UNION ALL
+    SELECT ${revokedValue} AS value, t.created_at, t.id FROM message_tombstones t
+      WHERE ${scope.eligibleTombstoneIds}
+  ) feed ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1)`;
 }
 
 function visiblePreview(userId: string) {
@@ -105,13 +120,16 @@ function visiblePreview(userId: string) {
   return sql<
     string | null
   >`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN (
-    SELECT CASE
+    ${visibleFallback(
+      scope,
+      sql`CASE
       WHEN m.deleted_at IS NOT NULL THEN ${MESSAGE_REVOKED_PREVIEW_TOKEN}
       WHEN m.kind = 'STORY_REACTION' THEN ${STORY_REACTION_PREVIEW_TOKEN}
       WHEN m.body IS NOT NULL AND m.body <> '' THEN left(m.body, ${MESSAGE_PREVIEW_LENGTH})
       ELSE ${ATTACHMENT_PREVIEW_TOKEN}
-    END FROM messages m WHERE ${scope.eligibleMessageIds}
-    ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+    END`,
+      sql`${MESSAGE_REVOKED_PREVIEW_TOKEN}`,
+    )}
   ) ELSE ${conversations.lastMessagePreview} END END`;
 }
 
@@ -120,20 +138,71 @@ function visibleSenderId(userId: string) {
   return sql<
     string | null
   >`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN
-    ${visibleFallback(scope, sql`m.sender_id`)}
-  ELSE ${messages.senderId} END END`;
+    ${visibleFallback(scope, sql`m.sender_id`, sql`t.sender_id`)}
+  ELSE COALESCE(${messages.senderId},
+    (SELECT t.sender_id FROM message_tombstones t WHERE t.id = ${conversations.lastMessageId})) END END`;
 }
 
 function visibleMessageAt(userId: string) {
   const scope = visibilityScope(userId);
   return sql<Date | null>`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN
-    ${visibleFallback(scope, sql`m.created_at`)}
+    ${visibleFallback(scope, sql`m.created_at`, sql`t.created_at`)}
   ELSE ${conversations.lastMessageAt} END END`.mapWith(conversations.lastMessageAt);
 }
 
 @Injectable()
 export class ConversationPgRepository implements ConversationRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
+
+  /** One-time snapshot backfill; unresolved references keep hard revoke disabled. */
+  async backfillRevocationBoundaries(): Promise<{
+    boundaries: number;
+    reads: number;
+    unresolvedBoundaries: number;
+    unresolvedReads: number;
+  }> {
+    return this.db.transaction(async (tx) => {
+      const boundaries = await tx.execute(sql`
+        UPDATE conversation_participants cp SET history_boundary_created_at = m.created_at
+        FROM messages m WHERE cp.history_boundary_message_id = m.id
+          AND cp.conversation_id = m.conversation_id AND cp.history_boundary_created_at IS NULL
+        RETURNING cp.user_id
+      `);
+      const tombstoneBoundaries = await tx.execute(sql`
+        UPDATE conversation_participants cp SET history_boundary_created_at = t.created_at
+        FROM message_tombstones t WHERE cp.history_boundary_message_id = t.id
+          AND cp.conversation_id = t.conversation_id AND cp.history_boundary_created_at IS NULL
+        RETURNING cp.user_id
+      `);
+      const reads = await tx.execute(sql`
+        UPDATE conversation_participants cp SET last_read_message_created_at = m.created_at
+        FROM messages m WHERE cp.last_read_message_id = m.id
+          AND cp.conversation_id = m.conversation_id AND cp.last_read_message_created_at IS NULL
+        RETURNING cp.user_id
+      `);
+      const tombstoneReads = await tx.execute(sql`
+        UPDATE conversation_participants cp SET last_read_message_created_at = t.created_at
+        FROM message_tombstones t WHERE cp.last_read_message_id = t.id
+          AND cp.conversation_id = t.conversation_id AND cp.last_read_message_created_at IS NULL
+        RETURNING cp.user_id
+      `);
+      const unresolved = await tx.execute<{
+        boundaries: number;
+        reads: number;
+      }>(sql`
+        SELECT
+          count(*) FILTER (WHERE history_boundary_message_id IS NOT NULL AND history_boundary_created_at IS NULL)::int AS boundaries,
+          count(*) FILTER (WHERE last_read_message_id IS NOT NULL AND last_read_message_created_at IS NULL)::int AS reads
+        FROM conversation_participants
+      `);
+      return {
+        boundaries: boundaries.rows.length + tombstoneBoundaries.rows.length,
+        reads: reads.rows.length + tombstoneReads.rows.length,
+        unresolvedBoundaries: unresolved.rows[0]?.boundaries ?? 0,
+        unresolvedReads: unresolved.rows[0]?.reads ?? 0,
+      };
+    });
+  }
 
   private getDirectKey(userAId: string, userBId: string): string {
     const [low, high] = canonicalPair(userAId, userBId);
@@ -312,14 +381,33 @@ export class ConversationPgRepository implements ConversationRepository {
       if (usersToAdd.length !== memberIds.length || usersToAdd.some((user) => !user.isActive)) {
         throw new BusinessError("USER_NOT_FOUND");
       }
-      const [latestMsg] = await tx
-        .select({ id: messages.id })
-        .from(messages)
-        .where(eq(messages.conversationId, conversationId))
-        .orderBy(desc(messages.createdAt), desc(messages.id))
-        .limit(1);
-      const boundaryId = latestMsg?.id ?? null;
-      const boundaryWasEmpty = !latestMsg;
+      // The inbox pointer survives a hard revoke, so a new member cannot see
+      // tombstones or messages from before joining.
+      let boundaryId = group.lastMessageId;
+      let boundaryAt = group.lastMessageAt;
+      if (!boundaryId || !boundaryAt) {
+        // A legacy conversation can have a missing inbox pointer even though
+        // tombstones remain. Treating that state as empty would expose old
+        // revoked messages to the next member.
+        const latest = await tx.execute<{ id: string; createdAt: string | Date }>(sql`
+          SELECT feed.id, feed.created_at AS "createdAt" FROM (
+            SELECT id, created_at FROM messages WHERE conversation_id = ${conversationId}::uuid
+            UNION ALL
+            SELECT id, created_at FROM message_tombstones WHERE conversation_id = ${conversationId}::uuid
+          ) feed ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1
+        `);
+        boundaryId = latest.rows[0]?.id ?? null;
+        const latestAt = latest.rows[0]?.createdAt;
+        boundaryAt = latestAt ? (latestAt instanceof Date ? latestAt : new Date(latestAt)) : null;
+      }
+      const boundaryWasEmpty = !boundaryId;
+      const exactBoundaryAt = boundaryId
+        ? sql`COALESCE(
+        (SELECT created_at FROM messages WHERE id = ${boundaryId}::uuid AND conversation_id = ${conversationId}::uuid),
+        (SELECT created_at FROM message_tombstones WHERE id = ${boundaryId}::uuid AND conversation_id = ${conversationId}::uuid),
+        ${boundaryAt}::timestamptz
+      )`
+        : null;
 
       await tx
         .insert(conversationParticipants)
@@ -329,6 +417,7 @@ export class ConversationPgRepository implements ConversationRepository {
             userId,
             role: "MEMBER" as const,
             historyBoundaryMessageId: boundaryId,
+            historyBoundaryCreatedAt: exactBoundaryAt,
             historyBoundaryWasEmpty: boundaryWasEmpty,
             joinGeneration: 1n,
           })),
@@ -340,8 +429,10 @@ export class ConversationPgRepository implements ConversationRepository {
             joinedAt: sql`clock_timestamp()`,
             leftAt: null,
             lastReadMessageId: boundaryId,
+            lastReadMessageCreatedAt: exactBoundaryAt,
             lastReadAt: sql`clock_timestamp()`,
             historyBoundaryMessageId: boundaryId,
+            historyBoundaryCreatedAt: exactBoundaryAt,
             historyBoundaryWasEmpty: boundaryWasEmpty,
             joinGeneration: sql`${conversationParticipants.joinGeneration} + 1`,
           },
@@ -787,11 +878,47 @@ export class ConversationPgRepository implements ConversationRepository {
         ),
       )
       .limit(1);
-    return Boolean(row);
+    if (row) return true;
+    const [tombstone] = await this.db
+      .select({ id: messageTombstones.id })
+      .from(messageTombstones)
+      .innerJoin(
+        conversationParticipants,
+        and(
+          eq(conversationParticipants.conversationId, messageTombstones.conversationId),
+          eq(conversationParticipants.userId, userId),
+          isNull(conversationParticipants.leftAt),
+        ),
+      )
+      .where(
+        and(
+          eq(messageTombstones.id, messageId),
+          eq(messageTombstones.conversationId, conversationId),
+          notExists(
+            this.db
+              .select({ messageId: messageHiddenForUsers.messageId })
+              .from(messageHiddenForUsers)
+              .where(
+                and(
+                  eq(messageHiddenForUsers.messageId, messageTombstones.id),
+                  eq(messageHiddenForUsers.userId, userId),
+                ),
+              ),
+          ),
+          messageVisibleToParticipant(
+            eq(messageTombstones.conversationId, conversationParticipants.conversationId),
+            { createdAt: sql`${messageTombstones.createdAt}`, id: sql`${messageTombstones.id}` },
+          ),
+        ),
+      )
+      .limit(1);
+    return Boolean(tombstone);
   }
 
   async getMessageRecipientUserIds(conversationId: string, messageId: string): Promise<string[]> {
-    const boundaryVisible = messageVisibleToParticipant(sql`m.conversation_id = ${conversationId}`);
+    const boundaryVisible = messageVisibleToParticipant(
+      eq(messages.conversationId, conversationId),
+    );
     const hiddenForUser = notExists(
       this.db
         .select({ messageId: messageHiddenForUsers.messageId })
@@ -818,7 +945,42 @@ export class ConversationPgRepository implements ConversationRepository {
           hiddenForUser,
         ),
       );
-    return rows.map(({ userId }) => userId);
+    if (rows.length > 0) return rows.map(({ userId }) => userId);
+    const tombstoneRows = await this.db
+      .select({ userId: conversationParticipants.userId })
+      .from(conversationParticipants)
+      .innerJoin(
+        messageTombstones,
+        and(
+          eq(messageTombstones.id, messageId),
+          eq(messageTombstones.conversationId, conversationId),
+        ),
+      )
+      .where(
+        and(
+          eq(conversationParticipants.conversationId, conversationId),
+          isNull(conversationParticipants.leftAt),
+          messageVisibleToParticipant(
+            sql`${messageTombstones.conversationId} = ${conversationId}`,
+            {
+              createdAt: sql`${messageTombstones.createdAt}`,
+              id: sql`${messageTombstones.id}`,
+            },
+          ),
+          notExists(
+            this.db
+              .select({ messageId: messageHiddenForUsers.messageId })
+              .from(messageHiddenForUsers)
+              .where(
+                and(
+                  eq(messageHiddenForUsers.messageId, messageTombstones.id),
+                  eq(messageHiddenForUsers.userId, conversationParticipants.userId),
+                ),
+              ),
+          ),
+        ),
+      );
+    return tombstoneRows.map(({ userId }) => userId);
   }
 
   async findDirectByParticipants(
@@ -1228,9 +1390,15 @@ export class ConversationPgRepository implements ConversationRepository {
       const [participant] = await tx
         .select({
           lastReadMessageId: conversationParticipants.lastReadMessageId,
+          lastReadMessageCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.lastReadMessageCreatedAt}::text`,
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
+          historyBoundaryCreatedAt: sql<
+            string | null
+          >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
           historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
-          joinedAt: conversationParticipants.joinedAt,
+          joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
         })
         .from(conversationParticipants)
         .where(
@@ -1244,8 +1412,8 @@ export class ConversationPgRepository implements ConversationRepository {
         .limit(1);
       if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
-      const [message] = await tx
-        .select({ id: messages.id, createdAt: messages.createdAt })
+      const [liveMessage] = await tx
+        .select({ id: messages.id, createdAt: sql<string>`${messages.createdAt}::text` })
         .from(messages)
         .where(
           and(
@@ -1265,60 +1433,77 @@ export class ConversationPgRepository implements ConversationRepository {
           ),
         )
         .limit(1);
-      const [boundary] = participant.historyBoundaryMessageId
-        ? await tx
-            .select({ id: messages.id, createdAt: messages.createdAt })
-            .from(messages)
-            .where(
-              and(
-                eq(messages.id, participant.historyBoundaryMessageId),
-                eq(messages.conversationId, conversationId),
+      // A revoked message remains visible as a tombstone and can be the
+      // newest item the client has seen. Keep the read cursor on that ID.
+      let message = liveMessage;
+      if (!message) {
+        const [tombstone] = await tx
+          .select({
+            id: messageTombstones.id,
+            createdAt: sql<string>`${messageTombstones.createdAt}::text`,
+          })
+          .from(messageTombstones)
+          .where(
+            and(
+              eq(messageTombstones.id, messageId),
+              eq(messageTombstones.conversationId, conversationId),
+              notExists(
+                tx
+                  .select({ messageId: messageHiddenForUsers.messageId })
+                  .from(messageHiddenForUsers)
+                  .where(
+                    and(
+                      eq(messageHiddenForUsers.messageId, messageTombstones.id),
+                      eq(messageHiddenForUsers.userId, userId),
+                    ),
+                  ),
               ),
-            )
-            .limit(1)
-        : [];
-      if (!message || (participant.historyBoundaryMessageId && !boundary)) {
-        throw new BusinessError("BAD_REQUEST");
+            ),
+          )
+          .limit(1);
+        message = tombstone;
       }
       if (
-        boundary &&
-        (message.createdAt < boundary.createdAt ||
-          (message.createdAt.getTime() === boundary.createdAt.getTime() &&
-            message.id <= boundary.id))
+        !message ||
+        (participant.historyBoundaryMessageId && !participant.historyBoundaryCreatedAt)
       ) {
         throw new BusinessError("BAD_REQUEST");
       }
       if (
-        !boundary &&
+        participant.historyBoundaryMessageId &&
+        participant.historyBoundaryCreatedAt &&
+        (message.createdAt < participant.historyBoundaryCreatedAt ||
+          (message.createdAt === participant.historyBoundaryCreatedAt &&
+            message.id <= participant.historyBoundaryMessageId))
+      ) {
+        throw new BusinessError("BAD_REQUEST");
+      }
+      if (
+        !participant.historyBoundaryMessageId &&
         !participant.historyBoundaryWasEmpty &&
         message.createdAt <= participant.joinedAt
       ) {
         throw new BusinessError("BAD_REQUEST");
       }
-      const [lastRead] = participant.lastReadMessageId
-        ? await tx
-            .select({ id: messages.id, createdAt: messages.createdAt })
-            .from(messages)
-            .where(
-              and(
-                eq(messages.id, participant.lastReadMessageId),
-                eq(messages.conversationId, conversationId),
-              ),
-            )
-            .limit(1)
-        : [];
+      if (participant.lastReadMessageId && !participant.lastReadMessageCreatedAt)
+        throw new BusinessError("BAD_REQUEST");
       if (
-        lastRead &&
-        (message.createdAt < lastRead.createdAt ||
-          (message.createdAt.getTime() === lastRead.createdAt.getTime() &&
-            message.id <= lastRead.id))
+        participant.lastReadMessageId &&
+        participant.lastReadMessageCreatedAt &&
+        (message.createdAt < participant.lastReadMessageCreatedAt ||
+          (message.createdAt === participant.lastReadMessageCreatedAt &&
+            message.id <= participant.lastReadMessageId))
       ) {
         return;
       }
 
       await tx
         .update(conversationParticipants)
-        .set({ lastReadMessageId: messageId, lastReadAt: sql`now()` })
+        .set({
+          lastReadMessageId: messageId,
+          lastReadMessageCreatedAt: sql`${message.createdAt}::timestamptz`,
+          lastReadAt: sql`now()`,
+        })
         .where(
           and(
             eq(conversationParticipants.conversationId, conversationId),
@@ -1345,6 +1530,7 @@ export class ConversationPgRepository implements ConversationRepository {
         and(
           eq(messages.conversationId, conversationId),
           isNull(messages.deletedAt),
+          ne(messages.kind, "CALL"),
           ne(messages.senderId, userId),
           sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
           messageVisibleToParticipant(
@@ -1356,9 +1542,10 @@ export class ConversationPgRepository implements ConversationRepository {
               // Sargable pre-filter so the (conversation_id, created_at) index can range-scan;
               // the ROW tie-break below keeps the counted rows byte-identical (>= because
               // rows sharing the last read's created_at but with a greater id still count).
-              sql`${messages.createdAt} >= (SELECT m.created_at FROM messages m WHERE m.id = ${conversationParticipants.lastReadMessageId})`,
+              sql`${conversationParticipants.lastReadMessageCreatedAt} IS NOT NULL`,
+              sql`${messages.createdAt} >= ${conversationParticipants.lastReadMessageCreatedAt}`,
               sql`ROW(${messages.createdAt}, ${messages.id}) > ROW(
-                (SELECT m.created_at FROM messages m WHERE m.id = ${conversationParticipants.lastReadMessageId}),
+                ${conversationParticipants.lastReadMessageCreatedAt},
                 ${conversationParticipants.lastReadMessageId}
               )`,
             ),
@@ -1392,6 +1579,7 @@ export class ConversationPgRepository implements ConversationRepository {
         and(
           inArray(messages.conversationId, conversationIds),
           isNull(messages.deletedAt),
+          ne(messages.kind, "CALL"),
           ne(messages.senderId, userId),
           sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
           messageVisibleToParticipant(
@@ -1403,9 +1591,10 @@ export class ConversationPgRepository implements ConversationRepository {
               // Sargable pre-filter so the (conversation_id, created_at) index can range-scan;
               // the ROW tie-break below keeps the counted rows byte-identical (>= because
               // rows sharing the last read's created_at but with a greater id still count).
-              sql`${messages.createdAt} >= (SELECT m.created_at FROM messages m WHERE m.id = ${conversationParticipants.lastReadMessageId})`,
+              sql`${conversationParticipants.lastReadMessageCreatedAt} IS NOT NULL`,
+              sql`${messages.createdAt} >= ${conversationParticipants.lastReadMessageCreatedAt}`,
               sql`ROW(${messages.createdAt}, ${messages.id}) > ROW(
-                (SELECT m.created_at FROM messages m WHERE m.id = ${conversationParticipants.lastReadMessageId}),
+                ${conversationParticipants.lastReadMessageCreatedAt},
                 ${conversationParticipants.lastReadMessageId}
               )`,
             ),

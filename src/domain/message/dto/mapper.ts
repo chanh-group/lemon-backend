@@ -115,6 +115,22 @@ export function toMessageResponse(
       ? { clientMsgId: message.clientMsgId }
       : {}),
     kind: message.kind,
+    ...(message.callId && { callId: message.callId }),
+    ...(message.call &&
+      message.kind === "CALL" && {
+        call: {
+          id: message.call.id,
+          callerId: message.call.callerId,
+          calleeId: message.call.calleeId,
+          media: message.call.media,
+          status: message.call.status,
+          startedAt: message.call.startedAt,
+          answeredAt: message.call.answeredAt,
+          endedAt: message.call.endedAt,
+          endReason: message.call.endReason,
+          durationSecs: message.call.durationSecs ?? 0,
+        },
+      }),
     body: message.deletedAt ? null : message.body,
     replyToId: message.deletedAt ? null : message.replyToId,
     storyId: message.deletedAt ? null : (message.storyId ?? null),

@@ -53,6 +53,27 @@ export interface MessageResponse {
   sender?: { id: string; username: string; fullName: string; avatarUrl: string | null };
   clientMsgId?: string;
   kind: MessageKind;
+  callId?: string | null;
+  call?: {
+    id: string;
+    callerId: string;
+    calleeId: string;
+    media: "VOICE" | "VIDEO";
+    status:
+      | "INITIATED"
+      | "RINGING"
+      | "ACCEPTED"
+      | "REJECTED"
+      | "MISSED"
+      | "CANCELLED"
+      | "COMPLETED"
+      | "FAILED";
+    startedAt: Date;
+    answeredAt: Date | null;
+    endedAt: Date | null;
+    endReason: string | null;
+    durationSecs: number;
+  };
   body: string | null;
   replyToId: string | null;
   replyTarget?: ReplyTargetResponse | null;

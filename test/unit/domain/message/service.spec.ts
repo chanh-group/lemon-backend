@@ -51,6 +51,7 @@ describe("MessageService", () => {
     conversationId: convId,
     senderId: userA,
     kind: "TEXT",
+    callId: null,
     body: "Hello",
     replyToId: null,
     storyId: null,
@@ -366,6 +367,19 @@ describe("MessageService", () => {
           replyToId: msgId,
         }),
       ).rejects.toThrow(expect.objectContaining({ code: "MESSAGE_REVOKED" }));
+      expect(createMessageMock).not.toHaveBeenCalled();
+    });
+
+    it("does not let users reply to a call marker", async () => {
+      findByIdMock.mockResolvedValue({ ...mockMessage, kind: "CALL", body: null, callId: msgId });
+      await expect(
+        service.sendMessage(userA, convId, {
+          body: "Reply",
+          kind: "TEXT",
+          clientMsgId: defaultClientMsgId,
+          replyToId: msgId,
+        }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(createMessageMock).not.toHaveBeenCalled();
     });
 
@@ -763,6 +777,13 @@ describe("MessageService", () => {
   });
 
   describe("revokeMessage", () => {
+    it("does not allow a caller to revoke the call marker for everyone", async () => {
+      findByIdMock.mockResolvedValue({ ...mockMessage, kind: "CALL", body: null, callId: msgId });
+      await expect(service.revokeMessage(userA, msgId)).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      expect(softDeleteMock).not.toHaveBeenCalled();
+    });
     it("throws MESSAGE_NOT_FOUND if message does not exist", async () => {
       findByIdMock.mockResolvedValue(null);
 
@@ -771,12 +792,14 @@ describe("MessageService", () => {
       );
     });
 
-    it("throws MESSAGE_REVOKED if already deleted", async () => {
+    it("returns the tombstone idempotently if already deleted", async () => {
       findByIdMock.mockResolvedValue({ ...mockMessage, deletedAt: new Date() });
 
-      await expect(service.revokeMessage(userA, msgId)).rejects.toThrow(
-        expect.objectContaining({ code: "MESSAGE_REVOKED" }),
-      );
+      await expect(service.revokeMessage(userA, msgId)).resolves.toMatchObject({
+        id: msgId,
+        body: null,
+      });
+      expect(softDeleteMock).not.toHaveBeenCalled();
     });
 
     it("throws FORBIDDEN if someone else tries to revoke", async () => {
@@ -1104,6 +1127,13 @@ describe("MessageService", () => {
   });
 
   describe("reactToMessage", () => {
+    it("does not allow reactions to call markers", async () => {
+      findByIdMock.mockResolvedValue({ ...mockMessage, kind: "CALL", body: null, callId: msgId });
+      await expect(service.reactToMessage(userA, msgId, "❤️")).rejects.toMatchObject({
+        code: "MESSAGE_NOT_FOUND",
+      });
+      expect(reactMessageMock).not.toHaveBeenCalled();
+    });
     it("calls repo.reactMessage and emits message:reaction to conversation room", async () => {
       findByIdMock.mockResolvedValue(mockMessage);
       reactMessageMock.mockResolvedValue({

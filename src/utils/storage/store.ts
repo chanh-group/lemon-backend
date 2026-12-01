@@ -22,6 +22,11 @@ export interface StorageService {
     objectKey: string,
   ): Promise<{ body: Uint8Array; contentType: string; contentLength: number } | null>;
   headObject(objectKey: string): Promise<{ contentLength: number; contentType: string } | null>;
+  copyObject(params: {
+    sourceBucket: string;
+    sourceKey: string;
+    destinationKey: string;
+  }): Promise<void>;
   // Batched delete; S3 reports missing keys as deleted, so re-running is idempotent.
   deleteObjects(objectKeys: string[]): Promise<{ deleted: string[]; failed: string[] }>;
   getBucket(): string;

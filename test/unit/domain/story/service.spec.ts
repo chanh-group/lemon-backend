@@ -206,6 +206,7 @@ describe("StoryService", () => {
       presignPut: vi.fn(),
       presignGet: presignGetMock,
       putObject: vi.fn(),
+      copyObject: vi.fn(),
       headObject: headObjectMock,
       getObject: vi.fn(),
       deleteObjects: vi.fn(),

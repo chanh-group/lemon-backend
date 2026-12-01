@@ -1,5 +1,15 @@
 import { sql } from "drizzle-orm";
-import { check, index, integer, pgEnum, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import {
+  check,
+  index,
+  integer,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uuid,
+} from "drizzle-orm/pg-core";
 import { uuidV7 } from "../../utils/database.js";
 import { conversations } from "../conversation/schema.js";
 import { users } from "../user/schema.js";
@@ -50,3 +60,21 @@ export const calls = pgTable(
 
 export type Call = typeof calls.$inferSelect;
 export type NewCall = typeof calls.$inferInsert;
+
+/** Hiding a call from history is private to one participant; the call itself remains intact. */
+export const callHistoryHiddenForUsers = pgTable(
+  "call_history_hidden_for_users",
+  {
+    callId: uuid("call_id")
+      .notNull()
+      .references(() => calls.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    hiddenAt: timestamp("hidden_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.callId, table.userId] }),
+    index("call_history_hidden_user_idx").on(table.userId),
+  ],
+);

@@ -18,10 +18,33 @@ function makeMessage(overrides: Partial<Message> = {}): Message {
     deletedAt: null,
     createdAt: new Date("2026-10-18T10:00:00Z"),
     ...overrides,
+    callId: overrides.callId ?? null,
   };
 }
 
 describe("toMessageResponse", () => {
+  it("returns only call display metadata and no connection credentials", () => {
+    const call = {
+      id: "call-1",
+      callerId: "u1",
+      calleeId: "u2",
+      media: "VIDEO" as const,
+      status: "COMPLETED" as const,
+      startedAt: new Date("2026-10-18T10:00:00Z"),
+      answeredAt: new Date("2026-10-18T10:00:05Z"),
+      endedAt: new Date("2026-10-18T10:01:00Z"),
+      endReason: "NORMAL",
+      durationSecs: 55,
+      accessToken: "sensitive-token-must-not-be-serialized",
+    };
+    const dto = toMessageResponse({
+      ...makeMessage({ kind: "CALL", body: null, callId: call.id }),
+      call,
+    });
+    expect(dto.callId).toBe(call.id);
+    expect(dto.call).toMatchObject({ id: call.id, media: "VIDEO", durationSecs: 55 });
+    expect(JSON.stringify(dto)).not.toContain("sensitive-token-must-not-be-serialized");
+  });
   it("maps visible fields and hides clientMsgId", () => {
     const dto = toMessageResponse(makeMessage());
 

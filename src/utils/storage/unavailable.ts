@@ -35,6 +35,14 @@ export class UnavailableStorageService implements StorageService {
     throw new StorageError("storage is not configured");
   }
 
+  async copyObject(_params: {
+    sourceBucket: string;
+    sourceKey: string;
+    destinationKey: string;
+  }): Promise<void> {
+    throw new StorageError("Storage unavailable");
+  }
+
   async deleteObjects(_objectKeys: string[]): Promise<{ deleted: string[]; failed: string[] }> {
     throw new StorageError("storage is not configured");
   }

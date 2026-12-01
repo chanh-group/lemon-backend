@@ -209,7 +209,14 @@ describe("Group chat across two Redis adapter nodes", () => {
       .expect(201);
     const received = await lateReply;
     expect(received.body).toBe("reply after join");
-    expect(received.replyTarget).toBeNull();
+    // Realtime cannot include viewer-specific quote data. The authenticated
+    // endpoint still denies the pre-join target to this member.
+    expect(received.replyTarget).toBeUndefined();
+    const hiddenTarget = await request(nodeB.getHttpServer())
+      .get(`/api/conversations/${conversationId}/messages/${old.body.data.id}/reply-target`)
+      .auth(tokens.get(lateMemberId)!, { type: "bearer" })
+      .expect(404);
+    expect(hiddenTarget.body.code).toBe("MESSAGE_NOT_FOUND");
 
     // Force leave-before-join on different Redis adapter nodes.
     const serverSocket = gatewayB.server.sockets.sockets.get(lateSocket.id!);

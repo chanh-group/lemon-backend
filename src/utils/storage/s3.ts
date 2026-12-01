@@ -1,4 +1,5 @@
 import {
+  CopyObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -216,6 +217,26 @@ export class S3StorageService implements StorageService {
         return null;
       }
       throw new StorageError("Failed to inspect object", err);
+    }
+  }
+
+  async copyObject(params: {
+    sourceBucket: string;
+    sourceKey: string;
+    destinationKey: string;
+  }): Promise<void> {
+    try {
+      const encodedSource = `/${encodeURIComponent(params.sourceBucket)}/${params.sourceKey.split("/").map(encodeURIComponent).join("/")}`;
+      await this.client.send(
+        new CopyObjectCommand({
+          Bucket: this.bucket,
+          Key: params.destinationKey,
+          CopySource: encodedSource,
+          MetadataDirective: "COPY",
+        }),
+      );
+    } catch (err) {
+      throw new StorageError("Failed to copy object", err);
     }
   }
 

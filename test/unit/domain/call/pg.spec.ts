@@ -11,6 +11,7 @@ function makeWhereResult(rows: unknown[] = []) {
   const orderByMock = vi.fn(() => ({ limit: limitMock }));
   return Object.assign(Promise.resolve(rows), {
     orderBy: orderByMock,
+    limit: limitMock,
   });
 }
 
@@ -18,7 +19,12 @@ function makeDb() {
   const whereMock = vi.fn((_condition: SQL) => makeWhereResult([]));
   const leftJoinMock2 = vi.fn(() => ({ where: whereMock }));
   const leftJoinMock1 = vi.fn(() => ({ leftJoin: leftJoinMock2 }));
-  const fromMock = vi.fn(() => ({ leftJoin: leftJoinMock1 }));
+  const innerJoinMock = vi.fn(() => ({ where: whereMock }));
+  const fromMock = vi.fn(() => ({
+    leftJoin: leftJoinMock1,
+    innerJoin: innerJoinMock,
+    where: whereMock,
+  }));
   const selectMock = vi.fn(() => ({ from: fromMock }));
 
   const updateReturningMock = vi.fn().mockResolvedValue([]);
@@ -29,23 +35,36 @@ function makeDb() {
   const updateMock = vi.fn(() => ({ set: updateSetMock }));
 
   const insertReturningMock = vi.fn().mockResolvedValue([]);
-  const insertValuesMock = vi.fn(() => ({ returning: insertReturningMock }));
+  const insertConflictMock = vi.fn().mockResolvedValue([]);
+  const insertValuesMock = vi.fn(() => ({
+    returning: insertReturningMock,
+    onConflictDoNothing: insertConflictMock,
+  }));
   const insertMock = vi.fn(() => ({ values: insertValuesMock }));
 
-  const db = {
+  const dbFields = {
     select: selectMock,
     insert: insertMock,
     update: updateMock,
+  };
+  const transactionMock = vi.fn((callback: (tx: DrizzleDb) => Promise<unknown>) =>
+    callback(db as DrizzleDb),
+  );
+  const db = {
+    ...dbFields,
+    transaction: transactionMock,
   } as unknown as DrizzleDb;
 
   return {
     db,
+    transactionMock,
     selectMock,
     fromMock,
     whereMock,
     insertMock,
     insertValuesMock,
     insertReturningMock,
+    insertConflictMock,
     updateMock,
     updateSetMock,
     updateWhereMock,
@@ -172,7 +191,7 @@ describe("CallPgRepository", () => {
   });
 
   it("updateStatus returns null if status condition does not match", async () => {
-    const { db, updateReturningMock } = makeDb();
+    const { db, updateReturningMock, insertMock } = makeDb();
     updateReturningMock.mockResolvedValueOnce([]);
 
     const repo = new CallPgRepository(db);
@@ -181,6 +200,42 @@ describe("CallPgRepository", () => {
     });
 
     expect(result).toBeNull();
+    expect(insertMock).not.toHaveBeenCalled();
+  });
+
+  it("writes one call marker inside the terminal status transaction without updating inbox", async () => {
+    const {
+      db,
+      transactionMock,
+      updateReturningMock,
+      whereMock,
+      insertMock,
+      insertValuesMock,
+      insertConflictMock,
+      updateMock,
+    } = makeDb();
+    const endedAt = new Date("2026-11-20T10:01:00Z");
+    updateReturningMock.mockResolvedValueOnce([{ ...rawCall, status: "COMPLETED", endedAt }]);
+    whereMock.mockReturnValueOnce(
+      makeWhereResult([{ ...rawRow, call: { ...rawCall, status: "COMPLETED", endedAt } }]),
+    );
+
+    const repo = new CallPgRepository(db);
+    await repo.updateStatus(callId, ["ACCEPTED"], { status: "COMPLETED", endedAt });
+
+    expect(transactionMock).toHaveBeenCalledOnce();
+    expect(insertMock).toHaveBeenCalledOnce();
+    expect(insertValuesMock).toHaveBeenCalledWith([
+      {
+        conversationId: convId,
+        senderId: callerId,
+        kind: "CALL",
+        callId,
+        createdAt: endedAt,
+      },
+    ]);
+    expect(insertConflictMock).toHaveBeenCalledOnce();
+    expect(updateMock).toHaveBeenCalledOnce();
   });
 
   it("findCallsByConversation paginates calls", async () => {
@@ -188,7 +243,7 @@ describe("CallPgRepository", () => {
     whereMock.mockReturnValueOnce(makeWhereResult([rawRow]));
 
     const repo = new CallPgRepository(db);
-    const page = await repo.findCallsByConversation(convId, 10);
+    const page = await repo.findCallsByConversation(convId, callerId, 10);
 
     expect(page.items).toHaveLength(1);
     expect(page.hasMore).toBe(false);
@@ -203,10 +258,24 @@ describe("CallPgRepository", () => {
 
     expect(page.items).toHaveLength(1);
     expect(page.hasMore).toBe(false);
+    const visibility = render(whereMock.mock.calls[0][0]);
+    expect(visibility.sql).toContain("message_hidden_for_users hidden");
+    expect(visibility.params).toContain(callerId);
+  });
+
+  it("checks whether a participant has hidden the call marker", async () => {
+    const { db, whereMock } = makeDb();
+    whereMock.mockReturnValueOnce(makeWhereResult([{ id: "event-1" }]));
+    const repo = new CallPgRepository(db);
+    await expect(repo.isHiddenForUser(callId, callerId)).resolves.toBe(true);
+    const visibility = render(whereMock.mock.calls[0][0]);
+    expect(visibility.params).toContain(callId);
+    expect(visibility.params).toContain(callerId);
   });
 
   it("cleanupStaleCalls closes expired ringing and accepted calls", async () => {
-    const { db, updateReturningMock, updateWhereMock, updateSetMock } = makeDb();
+    const { db, updateReturningMock, updateWhereMock, updateSetMock, insertConflictMock } =
+      makeDb();
     updateReturningMock
       .mockResolvedValueOnce([rawCall])
       .mockResolvedValueOnce([{ ...rawCall, status: "COMPLETED", endReason: "MAX_DURATION" }]);
@@ -216,6 +285,7 @@ describe("CallPgRepository", () => {
 
     expect(cleaned).toHaveLength(2);
     expect(cleaned[0].id).toBe(callId);
+    expect(insertConflictMock).toHaveBeenCalledOnce();
 
     const staleRingingQuery = render(updateWhereMock.mock.calls[0][0]);
     expect(staleRingingQuery.sql).toContain('"calls"."status" in');

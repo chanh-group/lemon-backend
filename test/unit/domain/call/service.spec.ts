@@ -26,6 +26,8 @@ describe("CallService", () => {
   let findCallsByConversationMock: Mock;
   let findCallsByUserMock: Mock;
   let cleanupStaleCallsMock: Mock;
+  let isHiddenForUserMock: Mock;
+  let hideHistoryForUserMock: Mock;
 
   let convFindByIdMock: Mock;
   let convExistsByIdMock: Mock;
@@ -44,6 +46,8 @@ describe("CallService", () => {
   let emitCallCancelledMock: Mock;
   let emitCallMissedMock: Mock;
   let emitCallEndedMock: Mock;
+  let emitCallHistoryUpdatedMock: Mock;
+  let emitCallTimelineUpdatedMock: Mock;
   let emitCallUserDisconnectedMock: Mock;
   let emitCallUserReconnectedMock: Mock;
 
@@ -113,6 +117,8 @@ describe("CallService", () => {
     findCallsByConversationMock = vi.fn().mockResolvedValue({ items: [mockCall], hasMore: false });
     findCallsByUserMock = vi.fn().mockResolvedValue({ items: [mockCall], hasMore: false });
     cleanupStaleCallsMock = vi.fn().mockResolvedValue([]);
+    isHiddenForUserMock = vi.fn().mockResolvedValue(false);
+    hideHistoryForUserMock = vi.fn().mockResolvedValue(undefined);
 
     const callRepo = {
       createCall: createCallMock,
@@ -122,6 +128,8 @@ describe("CallService", () => {
       findCallsByConversation: findCallsByConversationMock,
       findCallsByUser: findCallsByUserMock,
       cleanupStaleCalls: cleanupStaleCallsMock,
+      isHiddenForUser: isHiddenForUserMock,
+      hideHistoryForUser: hideHistoryForUserMock,
     } as unknown as CallRepository;
 
     convFindByIdMock = vi.fn().mockResolvedValue(mockConv);
@@ -154,6 +162,8 @@ describe("CallService", () => {
     emitCallCancelledMock = vi.fn();
     emitCallMissedMock = vi.fn();
     emitCallEndedMock = vi.fn();
+    emitCallHistoryUpdatedMock = vi.fn();
+    emitCallTimelineUpdatedMock = vi.fn();
     emitCallUserDisconnectedMock = vi.fn();
     emitCallUserReconnectedMock = vi.fn();
 
@@ -166,6 +176,8 @@ describe("CallService", () => {
       emitCallCancelled: emitCallCancelledMock,
       emitCallMissed: emitCallMissedMock,
       emitCallEnded: emitCallEndedMock,
+      emitCallHistoryUpdated: emitCallHistoryUpdatedMock,
+      emitCallTimelineUpdated: emitCallTimelineUpdatedMock,
       emitCallUserDisconnected: emitCallUserDisconnectedMock,
       emitCallUserReconnected: emitCallUserReconnectedMock,
     } as unknown as RealtimeService;
@@ -516,9 +528,10 @@ describe("CallService", () => {
     });
 
     it("successfully ends call from caller or callee, emitting call:ended", async () => {
-      updateStatusMock.mockResolvedValueOnce({
+      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce({
         ...mockCall,
         status: "COMPLETED",
+        answeredAt: new Date(),
         endedAt: new Date(),
         endReason: "NORMAL",
         durationSecs: 42,
@@ -542,11 +555,40 @@ describe("CallService", () => {
       );
       expect(leaveCallMock).toHaveBeenCalledWith([callerId, calleeId], callId);
       expect(result.status).toBe("COMPLETED");
+      expect(emitCallHistoryUpdatedMock).toHaveBeenCalledWith(callId, callerId, calleeId);
+      expect(emitCallTimelineUpdatedMock).toHaveBeenCalledWith(convId, callId, callerId, calleeId);
+    });
+
+    it("records a caller hangup before answer as CANCELLED", async () => {
+      updateStatusMock.mockResolvedValueOnce({
+        ...mockCall,
+        status: "CANCELLED",
+        endedAt: new Date(),
+        endReason: "CANCELLED",
+      });
+      const result = await service.endCall(callerId, callId);
+      expect(result.status).toBe("CANCELLED");
+      expect(updateStatusMock).toHaveBeenCalledWith(
+        callId,
+        ["INITIATED", "RINGING"],
+        expect.objectContaining({ status: "CANCELLED" }),
+      );
+    });
+
+    it("records a callee hangup before answer as REJECTED", async () => {
+      updateStatusMock.mockResolvedValueOnce({
+        ...mockCall,
+        status: "REJECTED",
+        endedAt: new Date(),
+        endReason: "USER_DECLINED",
+      });
+      const result = await service.endCall(calleeId, callId);
+      expect(result.status).toBe("REJECTED");
     });
 
     it("returns snapshot without side-effects when call is already in terminal state", async () => {
       // updateStatus returns null — call already COMPLETED/REJECTED/etc
-      updateStatusMock.mockResolvedValueOnce(null);
+      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
 
       const result = await service.endCall(callerId, callId);
 
@@ -708,7 +750,10 @@ describe("CallService", () => {
         endedAt: new Date(),
         endReason: "DISCONNECTED_TIMEOUT",
       };
-      updateStatusMock.mockResolvedValueOnce(null).mockResolvedValueOnce(completedCall);
+      updateStatusMock
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(completedCall);
       const deleteLiveKitRoomMock = vi
         .spyOn(service, "deleteLiveKitRoom")
         .mockResolvedValue(undefined);
@@ -723,7 +768,7 @@ describe("CallService", () => {
       );
       expect(updateStatusMock).toHaveBeenCalledWith(
         callId,
-        ["INITIATED", "RINGING", "ACCEPTED"],
+        ["ACCEPTED"],
         expect.objectContaining({ status: "COMPLETED", endReason: "DISCONNECTED_TIMEOUT" }),
       );
       expect(emitCallCancelledMock).not.toHaveBeenCalled();
@@ -826,6 +871,13 @@ describe("CallService", () => {
       expect(call.id).toBe(callId);
     });
 
+    it("does not return a call hidden by this participant", async () => {
+      isHiddenForUserMock.mockResolvedValue(true);
+      await expect(service.getCallById(callerId, callId)).rejects.toThrow(
+        new BusinessError("CALL_NOT_FOUND"),
+      );
+    });
+
     it("getCallById throws CALL_UNAUTHORIZED_PARTICIPANT for non-participant", async () => {
       await expect(service.getCallById("stranger", callId)).rejects.toThrow(
         new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT"),
@@ -833,11 +885,36 @@ describe("CallService", () => {
     });
   });
 
+  describe("hideCallHistory", () => {
+    it("hides a finished call only for its participant and is safe to repeat", async () => {
+      findByIdMock.mockResolvedValue({ ...mockCall, status: "COMPLETED" });
+      await service.hideCallHistory(callerId, callId);
+      await service.hideCallHistory(callerId, callId);
+      expect(hideHistoryForUserMock).toHaveBeenCalledTimes(2);
+      expect(hideHistoryForUserMock).toHaveBeenCalledWith(callId, callerId);
+    });
+
+    it("does not disclose another user's call", async () => {
+      findByIdMock.mockResolvedValue({ ...mockCall, status: "COMPLETED" });
+      await expect(service.hideCallHistory("stranger", callId)).rejects.toMatchObject({
+        code: "CALL_NOT_FOUND",
+      });
+      expect(hideHistoryForUserMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses to remove an active call from history", async () => {
+      await expect(service.hideCallHistory(callerId, callId)).rejects.toMatchObject({
+        code: "CALL_INVALID_STATE",
+      });
+      expect(hideHistoryForUserMock).not.toHaveBeenCalled();
+    });
+  });
+
   describe("listCalls", () => {
     it("lists calls by conversation", async () => {
       const page = await service.listCalls(callerId, { conversationId: convId, limit: 10 });
       expect(page.items).toHaveLength(1);
-      expect(findCallsByConversationMock).toHaveBeenCalledWith(convId, 10, undefined);
+      expect(findCallsByConversationMock).toHaveBeenCalledWith(convId, callerId, 10, undefined);
     });
 
     it("lists calls by user when conversationId is not provided", async () => {

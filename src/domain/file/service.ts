@@ -33,6 +33,8 @@ import {
 import type { PresignFileDto } from "./dto/request.js";
 import type { PresignFileResponse } from "./dto/response.js";
 import { FILE_NAME_SANITIZE_MAX_LENGTH } from "./constants.js";
+import { MESSAGE_REPOSITORY, type MessageRepository } from "../message/repository.js";
+import { get_env } from "../../helpers/index.js";
 
 const UPLOAD_RULES: Record<
   PresignFileDto["kind"],
@@ -96,6 +98,7 @@ export class FileService {
     @Optional()
     @Inject(CONVERSATION_REPOSITORY)
     private readonly conversations?: ConversationRepository,
+    @Optional() @Inject(MESSAGE_REPOSITORY) private readonly messages?: MessageRepository,
   ) {}
 
   private async assertChatMember(
@@ -132,6 +135,11 @@ export class FileService {
         mimeType: dto.mimeType,
         ...(dto.kind === "USER_AVATAR" && { contentLength: dto.sizeBytes }),
       });
+      if (dto.kind.startsWith("CHAT_")) {
+        if (!this.messages && get_env("MESSAGE_CLEANUP_WORKER_ENABLED", "false") === "true")
+          throw new BusinessError("CONFLICT");
+        await this.messages?.queueCleanupCandidates(this.storage.getBucket(), [objectKey]);
+      }
       this.logger.log("Presigned media upload", { userId, kind: dto.kind, objectKey });
       return { uploadUrl, objectKey, ...(avatarUrl && { avatarUrl }) };
     } catch (err) {
@@ -254,6 +262,11 @@ export class FileService {
     const avatarUrl = kind === "USER_AVATAR" ? avatarUrlForObjectKey(userId, objectKey) : undefined;
 
     try {
+      if (kind.startsWith("CHAT_")) {
+        if (!this.messages && get_env("MESSAGE_CLEANUP_WORKER_ENABLED", "false") === "true")
+          throw new BusinessError("CONFLICT");
+        await this.messages?.queueCleanupCandidates(this.storage.getBucket(), [objectKey]);
+      }
       await this.storage.putObject({
         objectKey,
         body: file.buffer,
