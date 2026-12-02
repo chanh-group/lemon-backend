@@ -97,6 +97,27 @@ export class CallPgRepository implements CallRepository {
       .onConflictDoNothing();
   }
 
+  async hideAllHistoryForUser(userId: string): Promise<void> {
+    await this.db
+      .insert(callHistoryHiddenForUsers)
+      .select(
+        this.db
+          .select({
+            callId: calls.id,
+            userId: sql<string>`${userId}::uuid`.as("user_id"),
+            hiddenAt: sql<Date>`now()`.as("hidden_at"),
+          })
+          .from(calls)
+          .where(
+            and(
+              or(eq(calls.callerId, userId), eq(calls.calleeId, userId)),
+              inArray(calls.status, TERMINAL_STATUSES),
+            ),
+          ),
+      )
+      .onConflictDoNothing();
+  }
+
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {
     const [inserted] = await this.db
       .insert(calls)

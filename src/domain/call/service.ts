@@ -733,6 +733,10 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     await this.callRepo.hideHistoryForUser(callId, userId);
   }
 
+  async clearCallHistory(userId: string): Promise<void> {
+    await this.callRepo.hideAllHistoryForUser(userId);
+  }
+
   async listCalls(
     userId: string,
     options: {

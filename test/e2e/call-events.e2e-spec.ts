@@ -257,4 +257,53 @@ describe.skipIf(!localTestDatabase)("call timeline events on isolated PostgreSQL
     });
     expect(await conversationRepo.countUnread(conversationId, calleeId)).toBe(1);
   });
+
+  it("clears every page for one participant and preserves ongoing calls and chat markers", async () => {
+    const incomingId = uuidv7();
+    const ongoingId = uuidv7();
+    await db.insert(calls).values([
+      {
+        id: incomingId,
+        conversationId,
+        callerId: calleeId,
+        calleeId: callerId,
+        media: "VOICE",
+        status: "RINGING",
+      },
+      {
+        id: ongoingId,
+        conversationId,
+        callerId,
+        calleeId,
+        media: "VIDEO",
+        status: "RINGING",
+      },
+    ]);
+    const firstPage = await callRepo.findCallsByUser(callerId, 1);
+    expect(firstPage.hasMore).toBe(true);
+
+    await callRepo.updateStatus(incomingId, ["RINGING"], {
+      status: "COMPLETED",
+      endedAt: new Date(),
+    });
+    await callRepo.hideAllHistoryForUser(callerId);
+    await callRepo.hideAllHistoryForUser(callerId);
+
+    expect((await callRepo.findCallsByUser(callerId, 1)).items.map((call) => call.id)).toEqual([
+      ongoingId,
+    ]);
+    expect((await callRepo.findCallsByUser(callerId, 1)).hasMore).toBe(false);
+    expect((await callRepo.findCallsByUser(calleeId, 20)).items.map((call) => call.id)).toEqual(
+      expect.arrayContaining([incomingId, ongoingId]),
+    );
+    expect((await callRepo.findCallsByConversation(conversationId, callerId, 20)).items).toEqual([
+      expect.objectContaining({ id: ongoingId }),
+    ]);
+    expect(
+      (await messageRepo.findTimeline(conversationId, callerId)).items.some(
+        (item) => item.callId === incomingId,
+      ),
+    ).toBe(true);
+    expect(await callRepo.findById(incomingId)).not.toBeNull();
+  });
 });

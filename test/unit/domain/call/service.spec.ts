@@ -28,6 +28,7 @@ describe("CallService", () => {
   let cleanupStaleCallsMock: Mock;
   let isHiddenForUserMock: Mock;
   let hideHistoryForUserMock: Mock;
+  let hideAllHistoryForUserMock: Mock;
 
   let convFindByIdMock: Mock;
   let convExistsByIdMock: Mock;
@@ -119,6 +120,7 @@ describe("CallService", () => {
     cleanupStaleCallsMock = vi.fn().mockResolvedValue([]);
     isHiddenForUserMock = vi.fn().mockResolvedValue(false);
     hideHistoryForUserMock = vi.fn().mockResolvedValue(undefined);
+    hideAllHistoryForUserMock = vi.fn().mockResolvedValue(undefined);
 
     const callRepo = {
       createCall: createCallMock,
@@ -130,6 +132,7 @@ describe("CallService", () => {
       cleanupStaleCalls: cleanupStaleCallsMock,
       isHiddenForUser: isHiddenForUserMock,
       hideHistoryForUser: hideHistoryForUserMock,
+      hideAllHistoryForUser: hideAllHistoryForUserMock,
     } as unknown as CallRepository;
 
     convFindByIdMock = vi.fn().mockResolvedValue(mockConv);
@@ -908,6 +911,12 @@ describe("CallService", () => {
       });
       expect(hideHistoryForUserMock).not.toHaveBeenCalled();
     });
+  });
+
+  it("clears call history in one repository operation for the current user", async () => {
+    await service.clearCallHistory(callerId);
+    expect(hideAllHistoryForUserMock).toHaveBeenCalledExactlyOnceWith(callerId);
+    expect(findByIdMock).not.toHaveBeenCalled();
   });
 
   describe("listCalls", () => {
