@@ -36,6 +36,7 @@ describe("CallController", () => {
   let endCallMock: Mock;
   let listCallsMock: Mock;
   let hideCallHistoryMock: Mock;
+  let clearCallHistoryMock: Mock;
   let checkMixedLimitMock: Mock;
 
   const mockUserId = "0193a2b1-0000-7000-8000-000000000001";
@@ -99,6 +100,7 @@ describe("CallController", () => {
       hasMore: false,
     });
     hideCallHistoryMock = vi.fn().mockResolvedValue(undefined);
+    clearCallHistoryMock = vi.fn().mockResolvedValue(undefined);
     checkMixedLimitMock = vi.fn().mockResolvedValue(true);
 
     const moduleRef = await Test.createTestingModule({
@@ -121,6 +123,7 @@ describe("CallController", () => {
             endCall: endCallMock,
             listCalls: listCallsMock,
             hideCallHistory: hideCallHistoryMock,
+            clearCallHistory: clearCallHistoryMock,
           },
         },
       ],
@@ -207,6 +210,11 @@ describe("CallController", () => {
   it("DELETE /calls/:id/history hides one call for the authenticated user", async () => {
     await request(server).delete(`/calls/${mockCallId}/history`).expect(204);
     expect(hideCallHistoryMock).toHaveBeenCalledWith(mockUserId, mockCallId);
+  });
+
+  it("DELETE /calls/history clears the authenticated user's history", async () => {
+    await request(server).delete("/calls/history").expect(204);
+    expect(clearCallHistoryMock).toHaveBeenCalledExactlyOnceWith(mockUserId);
   });
 
   it("POST /calls/:id/accept accepts a call", async () => {

@@ -82,6 +82,12 @@ export class CallController {
     return ok(data);
   }
 
+  @Delete("history")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async clearCallHistory(@Req() req: { user?: unknown }) {
+    await this.service.clearCallHistory(getAuthUser(req).id);
+  }
+
   @Delete(":id/history")
   @HttpCode(HttpStatus.NO_CONTENT)
   async hideCallHistory(@Req() req: { user?: unknown }, @Param("id", ParseUUIDPipe) id: string) {
