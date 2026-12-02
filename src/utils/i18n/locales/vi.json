@@ -30,7 +30,7 @@
   "PRESIGN_FAILED": "Không cấp được URL upload, vui lòng thử lại sau",
   "NOTE_NOT_FOUND": "Note không tồn tại hoặc đã hết hạn",
   "NOTE_EMPTY_CONTENT": "Nội dung note không được để trống",
-  "OTP_SENT": "Đã gửi mã OTP",
+  "OTP_SENT": "Đã tiếp nhận yêu cầu gửi mã OTP",
   "OTP_VERIFIED": "Mã OTP hợp lệ",
   "USER_CREATED": "Tạo tài khoản thành công",
   "SIGNED_IN": "Đăng nhập thành công",

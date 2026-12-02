@@ -94,7 +94,7 @@ describe("AuthController", () => {
       const res = await controller.requestOtp({ email: "lemon@example.com" }, "vi");
 
       expect(authService.requestOtp).toHaveBeenCalledWith({ email: "lemon@example.com" }, "vi");
-      expect(res).toEqual({ success: true, message: "Đã gửi mã OTP" });
+      expect(res).toEqual({ success: true, message: "Đã tiếp nhận yêu cầu gửi mã OTP" });
     });
 
     it("forwards the resolved language to the mail layer", async () => {
@@ -274,7 +274,7 @@ describe("AuthController", () => {
       );
       expect(res).toEqual({
         success: true,
-        message: "Đã gửi mã OTP",
+        message: "Đã tiếp nhận yêu cầu gửi mã OTP",
       });
     });
 

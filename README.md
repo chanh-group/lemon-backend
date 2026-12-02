@@ -80,6 +80,16 @@ Xem đầy đủ ở `.env.example`. Các biến quan trọng:
 
 Đọc env trong code luôn qua helper `get_env()` (`src/helpers/index.ts`) — thiếu biến bắt buộc là crash ngay lúc boot, không fail âm thầm.
 
+### Gửi OTP trên Render
+
+Render Free chặn SMTP outbound trên cổng 465/587. Cấu hình `MAIL_PROVIDER=resend`,
+`RESEND_API_KEY` và `MAIL_FROM` (địa chỉ thuộc domain đã xác minh tại Resend) trong
+biến môi trường của **BE**. OTP được gửi qua HTTPS; BE đợi Resend tiếp nhận yêu cầu
+trước khi hoàn tất request. `MAIL_PROVIDER=smtp` giữ Gmail/Mailpit cho local hoặc
+dịch vụ cho phép SMTP. Ở production bắt buộc chọn provider và cấu hình gửi hợp lệ;
+không dùng chế độ log-only. Giữ `DATABASE_URL` và các migration database độc lập
+với cấu hình email.
+
 ## Storage (S3)
 
 Media (story/note) upload trực tiếp lên S3-compatible storage bằng presigned URL. Cấu hình qua env (để trống ở dev cũng boot được — presign/verify sẽ fail closed 503):

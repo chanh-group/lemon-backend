@@ -45,6 +45,59 @@ describe("mail config", () => {
     expect(() => validate(config)).not.toThrow();
   });
 
+  it("requires an explicit, configured provider in production", () => {
+    expect(() => validate({ ...disabled(), provider: "", production: true })).toThrow(
+      "MAIL_PROVIDER must be smtp or resend",
+    );
+    expect(() => validate({ ...disabled(), provider: "smtp", production: true })).toThrow(
+      "SMTP credentials and SMTP_FROM are required in production",
+    );
+    expect(() =>
+      validate({ ...disabled(), provider: "smtp", from: "dev@localhost", production: true }),
+    ).toThrow("SMTP credentials and SMTP_FROM are required in production");
+    expect(() => validate({ ...disabled(), provider: "resend", production: true })).toThrow(
+      "RESEND_API_KEY and MAIL_FROM are required",
+    );
+    expect(() =>
+      validate({
+        ...disabled(),
+        provider: "resend",
+        resendApiKey: "  ",
+        from: " ",
+        production: true,
+      }),
+    ).toThrow("RESEND_API_KEY and MAIL_FROM are required");
+  });
+
+  it("reads Resend settings explicitly in production", () => {
+    const env: Record<string, string> = {
+      NODE_ENV: "production",
+      MAIL_PROVIDER: "resend",
+      RESEND_API_KEY: "re_example",
+      MAIL_FROM: "LemonChat <noreply@example.com>",
+    };
+    const config = from_env((key, fallback) => env[key] ?? fallback ?? "");
+    expect(config).toMatchObject({
+      provider: "resend",
+      resendApiKey: "re_example",
+      production: true,
+      from: "LemonChat <noreply@example.com>",
+    });
+    expect(() => validate(config)).not.toThrow();
+  });
+
+  it("accepts Resend with an API key and verified sender address", () => {
+    expect(() =>
+      validate({
+        ...disabled(),
+        provider: "resend",
+        resendApiKey: "re_example",
+        from: "LemonChat <noreply@example.com>",
+        production: true,
+      }),
+    ).not.toThrow();
+  });
+
   it("treats from-only config as an enabled dev relay", () => {
     const config = { ...disabled(), from: "dev@localhost" };
     expect(isEnabled(config)).toBe(true);

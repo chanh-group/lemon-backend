@@ -17,6 +17,12 @@ function enableSmtp(): void {
   process.env.SMTP_FROM = "LemonChat <lemon@gmail.com>";
 }
 
+function enableResend(): void {
+  process.env.MAIL_PROVIDER = "resend";
+  process.env.RESEND_API_KEY = "re_test_secret";
+  process.env.MAIL_FROM = "LemonChat <noreply@example.com>";
+}
+
 function stubTransport(sendMail: unknown): void {
   vi.spyOn(nodemailer, "createTransport").mockReturnValue({
     sendMail,
@@ -34,6 +40,7 @@ describe("MailService", () => {
   afterEach(() => {
     process.env = originalEnv;
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -106,12 +113,7 @@ describe("MailService", () => {
     const warn = vi.spyOn(Logger.prototype, "warn");
 
     const service = new MailService();
-    await service.sendOtp({
-      to: "retry@example.com",
-      code: "112233",
-      purpose: "reset",
-      lang: "vi",
-    });
+    await service.sendRaw({ to: "retry@example.com", subject: "s", text: "t", html: "h" });
     await vi.advanceTimersByTimeAsync(0);
 
     expect(mockSendMail).toHaveBeenCalledTimes(1);
@@ -184,12 +186,7 @@ describe("MailService", () => {
     const warn = vi.spyOn(Logger.prototype, "warn");
 
     const service = new MailService();
-    await service.sendOtp({
-      to: "retry@example.com",
-      code: "112233",
-      purpose: "reset",
-      lang: "vi",
-    });
+    await service.sendRaw({ to: "retry@example.com", subject: "s", text: "t", html: "h" });
 
     for (const backoff of MAIL_RETRY_BACKOFFS_MS) {
       await vi.advanceTimersByTimeAsync(0);
@@ -212,7 +209,7 @@ describe("MailService", () => {
     await service.onModuleDestroy();
   });
 
-  it("drops new sends when the mail queue is full", async () => {
+  it("drops new raw sends when the mail queue is full", async () => {
     enableSmtp();
     // Hold every worker slot so the queue can actually fill up; later
     // deliveries resolve instantly.
@@ -232,35 +229,16 @@ describe("MailService", () => {
 
     const service = new MailService();
     for (let i = 0; i < MAIL_QUEUE_CONCURRENCY; i++) {
-      await service.sendOtp({
-        to: "first@example.com",
-        code: "111111",
-        purpose: "signup",
-        lang: "vi",
-      });
+      await service.sendRaw({ to: "first@example.com", subject: "s", text: "t", html: "h" });
     }
     await vi.waitFor(() => expect(mockSendMail).toHaveBeenCalledTimes(MAIL_QUEUE_CONCURRENCY));
 
     for (let i = 0; i < MAIL_QUEUE_MAX_SIZE; i++) {
-      await service.sendOtp({
-        to: "queued@example.com",
-        code: "222222",
-        purpose: "signup",
-        lang: "vi",
-      });
+      await service.sendRaw({ to: "queued@example.com", subject: "s", text: "t", html: "h" });
     }
     expect(service.getQueueSize()).toBe(MAIL_QUEUE_MAX_SIZE);
 
-    await service.sendOtp({
-      to: "dropped@example.com",
-      code: "333333",
-      purpose: "signup",
-      lang: "vi",
-    });
     await service.sendRaw({ to: "dropped@example.com", subject: "raw", text: "raw", html: "raw" });
-    expect(warn).toHaveBeenCalledWith("Mail queue is full, dropping email", {
-      action: "mail.queue_full",
-    });
     expect(warn).toHaveBeenCalledWith("Mail queue is full, dropping raw email", {
       action: "mail.queue_full",
     });
@@ -268,5 +246,105 @@ describe("MailService", () => {
     for (const release of releases) release({ messageId: "first" });
     await service.onModuleDestroy();
     expect(mockSendMail).toHaveBeenCalledTimes(MAIL_QUEUE_MAX_SIZE + MAIL_QUEUE_CONCURRENCY);
+  });
+
+  it("waits for Resend to accept an OTP before resolving", async () => {
+    enableResend();
+    let complete: ((value: Response) => void) | undefined;
+    const send = vi.fn(
+      (_url: string, _options: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          complete = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", send);
+    const service = new MailService();
+    let settled = false;
+    const sending = service
+      .sendOtp({
+        to: "recipient@example.com",
+        code: "123456",
+        purpose: "signup",
+        lang: "vi",
+      })
+      .then(() => {
+        settled = true;
+      });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(send).toHaveBeenCalledWith(
+      "https://api.resend.com/emails",
+      expect.objectContaining({ method: "POST", signal: expect.any(AbortSignal) }),
+    );
+    const options = send.mock.calls[0]?.[1] as RequestInit;
+    expect(options.headers).toEqual(
+      expect.objectContaining({
+        Authorization: "Bearer re_test_secret",
+        "Idempotency-Key": expect.any(String),
+      }),
+    );
+    expect(JSON.parse(options.body as string)).toEqual(
+      expect.objectContaining({
+        from: "LemonChat <noreply@example.com>",
+        to: ["recipient@example.com"],
+        html: expect.stringContaining("123456"),
+        text: expect.stringContaining("123456"),
+      }),
+    );
+    complete?.({ ok: true, status: 200 } as Response);
+    await sending;
+    expect(settled).toBe(true);
+  });
+
+  it("does not expose recipient-specific rejection as account existence", async () => {
+    enableResend();
+    const error = vi.spyOn(Logger.prototype, "error");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 422 }));
+    const service = new MailService();
+    await expect(
+      service.sendOtp({
+        to: "recipient@example.com",
+        code: "123456",
+        purpose: "reset",
+        lang: "en",
+      }),
+    ).resolves.toBeUndefined();
+    expect(error).toHaveBeenCalledWith("OTP email rejected", {
+      action: "mail.otp_rejected",
+      status: 422,
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("recipient@example.com");
+  });
+
+  it("keeps the public response generic when Resend authentication fails", async () => {
+    enableResend();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 401 }));
+    const service = new MailService();
+    await expect(
+      service.sendOtp({
+        to: "recipient@example.com",
+        code: "123456",
+        purpose: "signup",
+        lang: "vi",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("keeps an ambiguous timeout retryable by the user", async () => {
+    enableResend();
+    const warn = vi.spyOn(Logger.prototype, "warn");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("timeout", "TimeoutError")));
+    const service = new MailService();
+    await expect(
+      service.sendOtp({
+        to: "recipient@example.com",
+        code: "123456",
+        purpose: "signup",
+        lang: "vi",
+      }),
+    ).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith("OTP email outcome unknown", {
+      action: "mail.otp_uncertain",
+    });
   });
 });

@@ -156,7 +156,7 @@ describe("AuthService", () => {
       expect(mockMailService.sendOtp).not.toHaveBeenCalled();
     });
 
-    it("stores OTP in cache and enqueues mail when email does not exist", async () => {
+    it("stores OTP in cache and requests mail when email does not exist", async () => {
       mockUserRepo.findByEmail.mockResolvedValueOnce(null);
 
       await authService.requestOtp({ email: "newuser@example.com" }, "vi");
@@ -172,6 +172,27 @@ describe("AuthService", () => {
           lang: "vi",
         }),
       );
+    });
+
+    it("waits for the mail provider result before completing the OTP request", async () => {
+      mockUserRepo.findByEmail.mockResolvedValueOnce(null);
+      let finishMail: (() => void) | undefined;
+      mockMailService.sendOtp.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishMail = resolve;
+          }),
+      );
+      let completed = false;
+      const request = authService.requestOtp({ email: "newuser@example.com" }, "vi").then(() => {
+        completed = true;
+      });
+
+      await vi.waitFor(() => expect(mockMailService.sendOtp).toHaveBeenCalledOnce());
+      expect(completed).toBe(false);
+      finishMail?.();
+      await request;
+      expect(completed).toBe(true);
     });
 
     it("fails closed with SystemError unavailable when the OTP cache write fails", async () => {

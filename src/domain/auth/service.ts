@@ -393,8 +393,8 @@ export class AuthService {
       lang,
     });
 
-    this.logger.log("Forgot password OTP sent", {
-      action: "auth.forgot_otp_sent",
+    this.logger.log("Forgot password OTP requested", {
+      action: "auth.forgot_otp_requested",
     });
   }
 

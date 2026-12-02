@@ -13,6 +13,9 @@ export const DEFAULT_SMTP_PORT = 587;
 export const EMAIL_SMTP_TIMEOUT_MS = 10_000;
 
 export interface MailConfig {
+  provider?: string;
+  resendApiKey?: string;
+  production?: boolean;
   host: string;
   port: number;
   username: string;
@@ -25,12 +28,17 @@ export interface MailConfig {
  * 587; credentials/from default to empty (log-only mode).
  */
 export function from_env(env: (key: string, def?: string) => string = get_env): MailConfig {
+  const production = env("APP_ENV", "") === "production" || env("NODE_ENV", "") === "production";
+  const provider = env("MAIL_PROVIDER", production ? "" : "smtp");
   return {
+    provider,
+    production,
+    resendApiKey: env("RESEND_API_KEY", "").trim(),
     host: env("SMTP_HOST", DEFAULT_SMTP_HOST),
     port: Number(env("SMTP_PORT", String(DEFAULT_SMTP_PORT))),
     username: env("SMTP_USERNAME", ""),
     password: env("SMTP_PASSWORD", ""),
-    from: env("SMTP_FROM", ""),
+    from: provider === "resend" ? env("MAIL_FROM", "").trim() : env("SMTP_FROM", ""),
   };
 }
 
@@ -47,6 +55,15 @@ export function isEnabled(config: MailConfig): boolean {
  * `from` is a config error, not a runtime surprise.
  */
 export function validate(config: MailConfig): void {
+  if (config.provider === "resend") {
+    if (!config.resendApiKey?.trim() || !config.from.trim()) {
+      throw new Error("RESEND_API_KEY and MAIL_FROM are required for Resend email delivery");
+    }
+    return;
+  }
+  if (config.provider !== undefined && config.provider !== "smtp") {
+    throw new Error("MAIL_PROVIDER must be smtp or resend");
+  }
   const hasUser = config.username !== "";
   const hasPass = config.password !== "";
   if (hasUser !== hasPass) {
@@ -54,6 +71,9 @@ export function validate(config: MailConfig): void {
   }
   if (hasUser && config.from === "") {
     throw new Error("SMTP_FROM is required when SMTP credentials are set");
+  }
+  if (config.production && (!hasUser || !hasPass)) {
+    throw new Error("SMTP credentials and SMTP_FROM are required in production");
   }
 }
 
