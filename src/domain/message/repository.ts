@@ -9,6 +9,13 @@ import type {
 import type { Call } from "../call/schema.js";
 import type { MessageReactionSummary } from "./dto/response.js";
 
+export interface MessageReactionResult {
+  reactions: MessageReactionSummary[];
+  conversationId: string;
+  messageKind: MessageKind;
+  directPartnerId?: string;
+}
+
 export type MessageWithAttachments = Message & {
   attachments?: MessageAttachment[];
   reactions?: MessageReaction[];
@@ -172,11 +179,7 @@ export interface MessageRepository {
     destinationKey: string,
   ): Promise<boolean>;
   backfillLegacyRevocations(limit: number): Promise<number>;
-  reactMessage(
-    userId: string,
-    messageId: string,
-    emoji: string,
-  ): Promise<{ reactions: MessageReactionSummary[]; conversationId: string }>;
+  reactMessage(userId: string, messageId: string, emoji: string): Promise<MessageReactionResult>;
 }
 
 export const MESSAGE_REPOSITORY = Symbol("MESSAGE_REPOSITORY");

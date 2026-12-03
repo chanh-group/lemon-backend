@@ -712,6 +712,16 @@ describe("MessagePgRepository.resolveWriteMiss", () => {
 });
 
 describe("MessagePgRepository.reactMessage", () => {
+  function activeMembership(
+    txSelect: ReturnType<typeof makeDb>["txSelect"],
+    kind: "GROUP" | "DIRECT",
+  ) {
+    return txSelect.limitMock
+      .mockResolvedValueOnce([{ conversationId, deletedAt: null }])
+      .mockResolvedValueOnce([{ kind }])
+      .mockResolvedValueOnce([{ userId: senderId }]);
+  }
+
   it("throws MESSAGE_NOT_FOUND when message does not exist", async () => {
     const { db, txSelect } = makeDb();
     txSelect.limitMock.mockResolvedValueOnce([]); // find message
@@ -737,6 +747,7 @@ describe("MessagePgRepository.reactMessage", () => {
   it("throws NOT_PARTICIPANT when user is not an active participant", async () => {
     const { db, txSelect } = makeDb();
     txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
+    txSelect.limitMock.mockResolvedValueOnce([{ kind: "GROUP" }]); // conversation exists
     txSelect.limitMock.mockResolvedValueOnce([]); // no participant
     const repo = new MessagePgRepository(db);
 
@@ -745,11 +756,27 @@ describe("MessagePgRepository.reactMessage", () => {
     );
   });
 
+  it("checks hidden and history-boundary visibility before writing", async () => {
+    const { db, txSelect, insertMock, deleteMock } = makeDb();
+    activeMembership(txSelect, "GROUP").mockResolvedValueOnce([]);
+
+    await expect(
+      new MessagePgRepository(db).reactMessage(senderId, messageId, "❤️"),
+    ).rejects.toMatchObject({ code: "MESSAGE_NOT_FOUND" });
+
+    const visibility = render(txSelect.whereMock.mock.calls[3][0]);
+    expect(visibility.sql).toContain('"message_hidden_for_users"');
+    expect(visibility.sql).toContain('"history_boundary_created_at"');
+    expect(txSelect.forMock).toHaveBeenNthCalledWith(1, "share");
+    expect(txSelect.forMock).toHaveBeenNthCalledWith(2, "share");
+    expect(txSelect.forMock).toHaveBeenNthCalledWith(3, "update", { of: messages });
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
   it("removes reaction when reacting with the same emoji (toggle off)", async () => {
     const { db, txSelect, deleteMock, deleteWhereMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
-    txSelect.limitMock.mockResolvedValueOnce([{ userId: senderId }]); // participant exists
-    txSelect.limitMock.mockResolvedValueOnce([{ kind: "GROUP" }]); // conversation kind
+    activeMembership(txSelect, "GROUP").mockResolvedValueOnce([{ kind: "TEXT" }]);
     txSelect.limitMock.mockResolvedValueOnce([{ emoji: "❤️", userId: senderId }]); // existing reaction
     txSelect.limitMock.mockResolvedValueOnce([]); // allReactions after removal
     const repo = new MessagePgRepository(db);
@@ -758,15 +785,13 @@ describe("MessagePgRepository.reactMessage", () => {
 
     expect(deleteMock).toHaveBeenCalledWith(messageReactions);
     expect(deleteWhereMock).toHaveBeenCalled();
-    expect(txSelect.forMock).toHaveBeenCalledWith("update");
-    expect(result).toEqual({ reactions: [], conversationId });
+    expect(txSelect.forMock).toHaveBeenCalledWith("update", { of: messages });
+    expect(result).toEqual({ reactions: [], conversationId, messageKind: "TEXT" });
   });
 
   it("upserts reaction when reacting with a new or different emoji", async () => {
     const { db, txSelect, insertMock, valuesMock, dbOnConflictMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
-    txSelect.limitMock.mockResolvedValueOnce([{ userId: senderId }]); // participant exists
-    txSelect.limitMock.mockResolvedValueOnce([{ kind: "GROUP" }]); // conversation kind
+    activeMembership(txSelect, "GROUP").mockResolvedValueOnce([{ kind: "TEXT" }]);
     txSelect.limitMock.mockResolvedValueOnce([{ emoji: "👍", userId: senderId }]); // existing reaction differs
     txSelect.limitMock.mockResolvedValueOnce([
       { emoji: "❤️", userId: senderId },
@@ -791,10 +816,9 @@ describe("MessagePgRepository.reactMessage", () => {
 
   it("rejects a direct reaction if the friendship is blocked under the transaction lock", async () => {
     const { db, txSelect, transactionMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
-    txSelect.limitMock.mockResolvedValueOnce([{ userId: senderId }]); // participant exists
-    txSelect.limitMock.mockResolvedValueOnce([{ kind: "DIRECT", partnerId }]); // conversation + partner in one query
-    txSelect.limitMock.mockResolvedValueOnce([{ status: "BLOCKED" }]); // friendship under share lock
+    activeMembership(txSelect, "DIRECT")
+      .mockResolvedValueOnce([{ id: partnerId }])
+      .mockResolvedValueOnce([{ status: "BLOCKED" }]);
     const repo = new MessagePgRepository(db);
 
     await expect(repo.reactMessage(senderId, messageId, "❤️")).rejects.toMatchObject({
@@ -804,12 +828,12 @@ describe("MessagePgRepository.reactMessage", () => {
     expect(txSelect.forMock).toHaveBeenCalledWith("share");
   });
 
-  it("allows a direct reaction when the friendship is accepted under the lock", async () => {
+  it("allows reaction to a direct call marker when the friendship is accepted under the lock", async () => {
     const { db, txSelect, insertMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
-    txSelect.limitMock.mockResolvedValueOnce([{ userId: senderId }]); // participant exists
-    txSelect.limitMock.mockResolvedValueOnce([{ kind: "DIRECT", partnerId }]); // conversation + partner in one query
-    txSelect.limitMock.mockResolvedValueOnce([{ status: "ACCEPTED" }]); // friendship under share lock
+    activeMembership(txSelect, "DIRECT")
+      .mockResolvedValueOnce([{ id: partnerId }])
+      .mockResolvedValueOnce([{ status: "ACCEPTED" }])
+      .mockResolvedValueOnce([{ kind: "CALL" }]);
     txSelect.limitMock.mockResolvedValueOnce([]); // no existing reaction
     txSelect.limitMock.mockResolvedValueOnce([{ emoji: "❤️", userId: senderId }]); // allReactions
     const repo = new MessagePgRepository(db);
@@ -820,14 +844,16 @@ describe("MessagePgRepository.reactMessage", () => {
     expect(result).toEqual({
       reactions: [{ emoji: "❤️", count: 1, userIds: [senderId] }],
       conversationId,
+      messageKind: "CALL",
+      directPartnerId: partnerId,
     });
   });
 
   it("skips the friendship gate when the direct partner has left the conversation", async () => {
     const { db, txSelect, insertMock } = makeDb();
-    txSelect.limitMock.mockResolvedValueOnce([{ conversationId, deletedAt: null }]); // msg exists
-    txSelect.limitMock.mockResolvedValueOnce([{ userId: senderId }]); // participant exists
-    txSelect.limitMock.mockResolvedValueOnce([{ kind: "DIRECT", partnerId: null }]); // no active partner
+    activeMembership(txSelect, "DIRECT")
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ kind: "TEXT" }]);
     txSelect.limitMock.mockResolvedValueOnce([]); // no existing reaction
     txSelect.limitMock.mockResolvedValueOnce([]); // allReactions
     const repo = new MessagePgRepository(db);
@@ -835,7 +861,7 @@ describe("MessagePgRepository.reactMessage", () => {
     const result = await repo.reactMessage(senderId, messageId, "❤️");
 
     expect(insertMock).toHaveBeenCalledWith(messageReactions);
-    expect(result).toEqual({ reactions: [], conversationId });
+    expect(result).toEqual({ reactions: [], conversationId, messageKind: "TEXT" });
   });
 });
 

@@ -4,7 +4,7 @@ import { and, desc, eq, gte, gt, inArray, lte, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { users } from "../user/schema.js";
-import { messageHiddenForUsers, messages } from "../message/schema.js";
+import { messages } from "../message/schema.js";
 import { toCursorPage, type CursorPage } from "../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
@@ -61,12 +61,7 @@ export class CallPgRepository implements CallRepository {
 
   private notHiddenForUser(userId: string) {
     return sql`NOT EXISTS (SELECT 1 FROM call_history_hidden_for_users h
-      WHERE h.call_id = ${calls.id} AND h.user_id = ${userId}::uuid)
-      AND NOT EXISTS (
-      SELECT 1 FROM messages call_marker
-      JOIN message_hidden_for_users hidden ON hidden.message_id = call_marker.id
-      WHERE call_marker.call_id = ${calls.id} AND hidden.user_id = ${userId}::uuid
-    )`;
+      WHERE h.call_id = ${calls.id} AND h.user_id = ${userId}::uuid)`;
   }
 
   async isHiddenForUser(callId: string, userId: string): Promise<boolean> {
@@ -80,14 +75,7 @@ export class CallPgRepository implements CallRepository {
         ),
       )
       .limit(1);
-    if (historyHidden) return true;
-    const [row] = await this.db
-      .select({ id: messageHiddenForUsers.messageId })
-      .from(messages)
-      .innerJoin(messageHiddenForUsers, eq(messageHiddenForUsers.messageId, messages.id))
-      .where(and(eq(messages.callId, callId), eq(messageHiddenForUsers.userId, userId)))
-      .limit(1);
-    return Boolean(row);
+    return Boolean(historyHidden);
   }
 
   async hideHistoryForUser(callId: string, userId: string): Promise<void> {

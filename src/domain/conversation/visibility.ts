@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { messages } from "../message/schema.js";
+import { messageHiddenForUsers, messages } from "../message/schema.js";
 import { conversationParticipants } from "./schema.js";
 
 /**
@@ -24,5 +24,13 @@ export function messageVisibleToParticipant(
       AND ROW(${row.createdAt}, ${row.id}) > ROW(${conversationParticipants.historyBoundaryCreatedAt}, ${conversationParticipants.historyBoundaryMessageId}))
     OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = true)
     OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = false AND ${row.createdAt} > ${conversationParticipants.joinedAt})
+  )`;
+}
+
+export function messageNotHiddenForViewer(messageId: SQL, viewerId: string | SQL): SQL {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM ${messageHiddenForUsers}
+    WHERE ${messageHiddenForUsers.messageId} = ${messageId}
+      AND ${messageHiddenForUsers.userId} = ${viewerId}
   )`;
 }

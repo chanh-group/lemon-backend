@@ -1819,7 +1819,6 @@ describe("ConversationPgRepository.canAccessMessage", () => {
     const selectMock = vi
       .fn()
       .mockReturnValueOnce({ from: outerFromMock })
-      .mockReturnValueOnce({ from: subFromMock })
       .mockReturnValueOnce({ from: outerFromMock })
       .mockReturnValueOnce({ from: subFromMock });
     const db = { select: selectMock } as unknown as DrizzleDb;
@@ -1827,9 +1826,7 @@ describe("ConversationPgRepository.canAccessMessage", () => {
   }
 
   it("returns true when an active participant can see the message", async () => {
-    const { db, outerWhereMock, subWhereMock, innerJoinMock, limitMock } = makeCanAccessDb([
-      { id: msgId },
-    ]);
+    const { db, outerWhereMock, innerJoinMock, limitMock } = makeCanAccessDb([{ id: msgId }]);
     const repo = new ConversationPgRepository(db);
 
     await expect(repo.canAccessMessage(convRow.id, userAId, msgId)).resolves.toBe(true);
@@ -1842,15 +1839,12 @@ describe("ConversationPgRepository.canAccessMessage", () => {
     expect(join.sql).toContain('"conversation_participants"."left_at" is null');
     expect(join.params).toEqual([userAId]);
 
-    const sub = render(subWhereMock.mock.calls[0][0]);
-    expect(sub.sql).toContain('"message_hidden_for_users"."message_id" =');
-    expect(sub.sql).toContain('"message_hidden_for_users"."user_id" =');
-    expect(sub.params).toEqual([userAId]);
-
     const where = render(outerWhereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"messages"."id" =');
     expect(where.sql).toContain('"messages"."conversation_id" =');
-    expect(where.sql).toContain("not exists");
+    expect(where.sql).toContain('"message_hidden_for_users"."message_id" = "messages"."id"');
+    expect(where.sql).toContain('"message_hidden_for_users"."user_id" =');
+    expect(where.sql).toMatch(/not exists/i);
     expect(where.sql).toContain("ROW(");
     expect(where.params).toEqual([msgId, convRow.id, userAId]);
   });
@@ -1874,7 +1868,6 @@ describe("ConversationPgRepository.getMessageRecipientUserIds", () => {
     const outerFromMock = vi.fn(() => ({ innerJoin: innerJoinMock }));
     const selectMock = vi
       .fn()
-      .mockReturnValueOnce({ from: subFromMock })
       .mockReturnValueOnce({ from: outerFromMock })
       .mockReturnValueOnce({ from: outerFromMock })
       .mockReturnValueOnce({ from: subFromMock });
@@ -1883,7 +1876,7 @@ describe("ConversationPgRepository.getMessageRecipientUserIds", () => {
   }
 
   it("returns the active participants who can see the message", async () => {
-    const { db, whereMock, subWhereMock, innerJoinMock } = makeRecipientsDb([
+    const { db, whereMock, innerJoinMock } = makeRecipientsDb([
       { userId: userAId },
       { userId: userBId },
     ]);
@@ -1900,15 +1893,15 @@ describe("ConversationPgRepository.getMessageRecipientUserIds", () => {
     expect(join.sql).toContain('"messages"."conversation_id" =');
     expect(join.params).toEqual([msgId, convRow.id]);
 
-    const sub = render(subWhereMock.mock.calls[0][0]);
-    expect(sub.sql).toContain('"message_hidden_for_users"."message_id" =');
-    expect(sub.params).toEqual([]);
-
     const where = render(whereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"conversation_participants"."conversation_id" =');
     expect(where.sql).toContain('"conversation_participants"."left_at" is null');
     expect(where.sql).toContain("boundary_message");
-    expect(where.sql).toContain("not exists");
+    expect(where.sql).toContain('"message_hidden_for_users"."message_id" = "messages"."id"');
+    expect(where.sql).toContain(
+      '"message_hidden_for_users"."user_id" = "conversation_participants"."user_id"',
+    );
+    expect(where.sql).toMatch(/not exists/i);
     expect(where.params).toEqual([convRow.id, convRow.id]);
   });
 
