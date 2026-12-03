@@ -1127,17 +1127,36 @@ describe("MessageService", () => {
   });
 
   describe("reactToMessage", () => {
-    it("does not allow reactions to call markers", async () => {
-      findByIdMock.mockResolvedValue({ ...mockMessage, kind: "CALL", body: null, callId: msgId });
-      await expect(service.reactToMessage(userA, msgId, "❤️")).rejects.toMatchObject({
-        code: "MESSAGE_NOT_FOUND",
-      });
-      expect(reactMessageMock).not.toHaveBeenCalled();
-    });
-    it("calls repo.reactMessage and emits message:reaction to conversation room", async () => {
-      findByIdMock.mockResolvedValue(mockMessage);
+    it.each([{ recipients: [userA] }, { recipients: [] }])(
+      "sends direct CALL reactions only to the visible recipients ($recipients)",
+      async ({ recipients }) => {
+        const reactions = [{ emoji: "❤️", count: 1, userIds: [userA] }];
+        reactMessageMock.mockResolvedValue({
+          conversationId: convId,
+          messageKind: "CALL",
+          directPartnerId: userB,
+          reactions,
+        });
+        getMessageRecipientUserIdsMock.mockResolvedValue(recipients);
+        await expect(service.reactToMessage(userA, msgId, "❤️")).resolves.toEqual({
+          messageId: msgId,
+          reactions,
+        });
+        expect(reactMessageMock).toHaveBeenCalledWith(userA, msgId, "❤️");
+        expect(findByIdMock).not.toHaveBeenCalled();
+        expect(getMessageRecipientUserIdsMock).toHaveBeenCalledWith(convId, msgId);
+        expect(emitMessageReactionMock).toHaveBeenCalledWith(
+          convId,
+          { messageId: msgId, userId: userA, emoji: "❤️", reactions },
+          recipients,
+        );
+      },
+    );
+    it("keeps direct text reactions in the conversation room", async () => {
       reactMessageMock.mockResolvedValue({
         conversationId: convId,
+        messageKind: "TEXT",
+        directPartnerId: userB,
         reactions: [{ emoji: "❤️", count: 1, userIds: [userA] }],
       });
 
@@ -1152,23 +1171,39 @@ describe("MessageService", () => {
           emoji: "❤️",
           reactions: [{ emoji: "❤️", count: 1, userIds: [userA] }],
         },
-        expect.any(Array),
+        undefined,
       );
+      expect(getMessageRecipientUserIdsMock).not.toHaveBeenCalled();
       expect(result).toEqual({
         messageId: msgId,
         reactions: [{ emoji: "❤️", count: 1, userIds: [userA] }],
       });
     });
 
-    it("propagates USER_BLOCKED from the reaction transaction without emitting", async () => {
-      findByIdMock.mockResolvedValue(mockMessage);
-      reactMessageMock.mockRejectedValue(new BusinessError("USER_BLOCKED"));
-
-      await expect(service.reactToMessage(userA, msgId, "❤️")).rejects.toMatchObject({
-        code: "USER_BLOCKED",
+    it("keeps group reactions scoped to visible recipients", async () => {
+      reactMessageMock.mockResolvedValue({
+        conversationId: convId,
+        messageKind: "TEXT",
+        reactions: [],
       });
-      expect(emitMessageReactionMock).not.toHaveBeenCalled();
+      getMessageRecipientUserIdsMock.mockResolvedValue([userA]);
+      await service.reactToMessage(userA, msgId, "❤️");
+      expect(emitMessageReactionMock).toHaveBeenCalledWith(
+        convId,
+        { messageId: msgId, userId: userA, emoji: "❤️", reactions: [] },
+        [userA],
+      );
     });
+
+    it.each(["USER_BLOCKED", "MESSAGE_NOT_FOUND", "NOT_PARTICIPANT"] as const)(
+      "propagates %s from the reaction transaction without emitting",
+      async (code) => {
+        reactMessageMock.mockRejectedValue(new BusinessError(code));
+
+        await expect(service.reactToMessage(userA, msgId, "❤️")).rejects.toMatchObject({ code });
+        expect(emitMessageReactionMock).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe("getReplyTarget", () => {

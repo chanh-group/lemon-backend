@@ -7,7 +7,10 @@ import { get_env } from "../../helpers/index.js";
 import { S3_PRESIGN_TTL_SECS } from "../../utils/cache/constants.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../../utils/errors/pg.js";
 import { conversations, conversationParticipants } from "../conversation/schema.js";
-import { messageVisibleToParticipant } from "../conversation/visibility.js";
+import {
+  messageNotHiddenForViewer,
+  messageVisibleToParticipant,
+} from "../conversation/visibility.js";
 import { calls } from "../call/schema.js";
 import { users } from "../user/schema.js";
 import { friendships } from "../friend/schema.js";
@@ -28,6 +31,7 @@ import type {
   AttachmentInsertData,
   AttachmentResponseSource,
   CreatedMessageResult,
+  MessageReactionResult,
   MessageRepository,
   MessageTimelineResult,
   MessageWithAttachments,
@@ -50,7 +54,6 @@ import {
   messages,
 } from "./schema.js";
 import { groupReactions } from "./dto/mapper.js";
-import type { MessageReactionSummary } from "./dto/response.js";
 
 function revokedMessage(row: MessageTombstone): Message {
   return {
@@ -1385,39 +1388,9 @@ export class MessagePgRepository implements MessageRepository {
     userId: string,
     messageId: string,
     emoji: string,
-  ): Promise<{ reactions: MessageReactionSummary[]; conversationId: string }> {
+  ): Promise<MessageReactionResult> {
     return this.db.transaction(async (tx) => {
-      const [msg] = await tx
-        .select({
-          id: messages.id,
-          conversationId: messages.conversationId,
-          deletedAt: messages.deletedAt,
-          kind: messages.kind,
-        })
-        .from(messages)
-        .where(eq(messages.id, messageId))
-        .for("update")
-        .limit(1);
-
-      if (!msg || msg.deletedAt || msg.kind === "CALL")
-        throw new BusinessError("MESSAGE_NOT_FOUND");
-
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, msg.conversationId),
-            eq(conversationParticipants.userId, userId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
-
-      if (!participant) throw new BusinessError("NOT_PARTICIPANT");
-
-      await this.assertDirectReactionAllowed(tx, msg.conversationId, userId);
+      const target = await this.lockReactionTarget(tx, userId, messageId);
 
       const [existing] = await tx
         .select()
@@ -1447,38 +1420,90 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messageReactions.messageId, messageId));
 
       return {
+        ...target,
         reactions: groupReactions(allReactions) ?? [],
-        conversationId: msg.conversationId,
       };
     });
   }
 
-  /**
-   * Direct conversations gate reactions on the accepted friendship, checked
-   * under the transaction lock. The pair is derived from the conversation so
-   * the locked message select stays the single source of truth.
-   */
-  private async assertDirectReactionAllowed(
+  private async lockReactionTarget(
+    tx: DbTx,
+    userId: string,
+    messageId: string,
+  ): Promise<Omit<MessageReactionResult, "reactions">> {
+    const [target] = await tx
+      .select({ conversationId: messages.conversationId, deletedAt: messages.deletedAt })
+      .from(messages)
+      .where(eq(messages.id, messageId))
+      .limit(1);
+    if (!target || target.deletedAt) throw new BusinessError("MESSAGE_NOT_FOUND");
+    const { conversationId } = target;
+
+    // Match hide/revoke and group membership lock order. Check visibility in a
+    // later statement so it sees any hide that committed while waiting here.
+    const [conversation] = await tx
+      .select({ kind: conversations.kind })
+      .from(conversations)
+      .where(and(eq(conversations.id, conversationId), isNull(conversations.deletedAt)))
+      .for("share")
+      .limit(1);
+    if (!conversation) throw new BusinessError("NOT_PARTICIPANT");
+
+    const ownActiveMembership = and(
+      eq(conversationParticipants.conversationId, conversationId),
+      eq(conversationParticipants.userId, userId),
+      isNull(conversationParticipants.leftAt),
+    );
+    const [participant] = await tx
+      .select({ userId: conversationParticipants.userId })
+      .from(conversationParticipants)
+      .where(ownActiveMembership)
+      .for("share")
+      .limit(1);
+    if (!participant) throw new BusinessError("NOT_PARTICIPANT");
+
+    const directPartnerId =
+      conversation.kind === "DIRECT"
+        ? await this.lockDirectReactionFriendship(tx, conversationId, userId)
+        : undefined;
+    const [msg] = await tx
+      .select({ kind: messages.kind })
+      .from(messages)
+      .innerJoin(conversationParticipants, ownActiveMembership)
+      .where(
+        and(
+          eq(messages.id, messageId),
+          eq(messages.conversationId, conversationId),
+          isNull(messages.deletedAt),
+          messageNotHiddenForViewer(sql`${messages.id}`, userId),
+          messageVisibleToParticipant(eq(messages.conversationId, conversationId)),
+        ),
+      )
+      .for("update", { of: messages })
+      .limit(1);
+    if (!msg) throw new BusinessError("MESSAGE_NOT_FOUND");
+    return { conversationId, messageKind: msg.kind, directPartnerId };
+  }
+
+  private async lockDirectReactionFriendship(
     tx: DbTx,
     conversationId: string,
     userId: string,
-  ): Promise<void> {
-    const [direct] = await tx
-      .select({ kind: conversations.kind, partnerId: conversationParticipants.userId })
-      .from(conversations)
-      .leftJoin(
-        conversationParticipants,
+  ): Promise<string | undefined> {
+    const [partner] = await tx
+      .select({ id: conversationParticipants.userId })
+      .from(conversationParticipants)
+      .where(
         and(
-          eq(conversationParticipants.conversationId, conversations.id),
+          eq(conversationParticipants.conversationId, conversationId),
           ne(conversationParticipants.userId, userId),
           isNull(conversationParticipants.leftAt),
         ),
       )
-      .where(eq(conversations.id, conversationId))
       .limit(1);
-    if (!direct || direct.kind !== "DIRECT" || !direct.partnerId) return;
+    if (!partner) return;
 
-    const [userLow, userHigh] = [userId, direct.partnerId].sort();
+    const [userLow, userHigh] = [userId, partner.id].sort();
     const [relation] = await tx
       .select({ status: friendships.status })
       .from(friendships)
@@ -1487,5 +1512,6 @@ export class MessagePgRepository implements MessageRepository {
       .limit(1);
     if (relation?.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
     if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
+    return partner.id;
   }
 }

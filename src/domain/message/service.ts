@@ -666,17 +666,12 @@ export class MessageService {
     messageId: string,
     emoji: string,
   ): Promise<{ messageId: string; reactions: MessageReactionSummary[] }> {
-    const message = await this.messageRepo.findById(messageId, false);
-    if (!message || message.deletedAt || message.kind === "CALL")
-      throw new BusinessError("MESSAGE_NOT_FOUND");
-    const partnerId = await this.assertDirectConversationAllowed(message.conversationId, userId);
-    if (!(await this.convRepo.canAccessMessage(message.conversationId, userId, message.id)))
-      throw new BusinessError("MESSAGE_NOT_FOUND");
-    const result = await this.messageRepo.reactMessage(userId, messageId, emoji);
-    const { reactions, conversationId } = result;
-    const recipientUserIds = partnerId
-      ? undefined
-      : await this.getVisibleGroupRecipients(conversationId, messageId);
+    const { reactions, conversationId, messageKind, directPartnerId } =
+      await this.messageRepo.reactMessage(userId, messageId, emoji);
+    const recipientUserIds =
+      messageKind === "CALL" || !directPartnerId
+        ? await this.convRepo.getMessageRecipientUserIds(conversationId, messageId)
+        : undefined;
     this.realtimeService.emitMessageReaction(
       conversationId,
       { messageId, userId, emoji, reactions },

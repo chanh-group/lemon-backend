@@ -34,7 +34,7 @@ import type {
   GroupCreateRequestMatch,
 } from "./repository.js";
 import { avatarCleanupJobs, conversationParticipants, conversations } from "./schema.js";
-import { messageVisibleToParticipant } from "./visibility.js";
+import { messageNotHiddenForViewer, messageVisibleToParticipant } from "./visibility.js";
 import { canonicalPair, toCursorPage } from "../shared.js";
 import {
   AVATAR_CLEANUP_ERROR_MAX_LENGTH,
@@ -861,17 +861,7 @@ export class ConversationPgRepository implements ConversationRepository {
         and(
           eq(messages.id, messageId),
           eq(messages.conversationId, conversationId),
-          notExists(
-            this.db
-              .select({ messageId: messageHiddenForUsers.messageId })
-              .from(messageHiddenForUsers)
-              .where(
-                and(
-                  eq(messageHiddenForUsers.messageId, messages.id),
-                  eq(messageHiddenForUsers.userId, userId),
-                ),
-              ),
-          ),
+          messageNotHiddenForViewer(sql`${messages.id}`, userId),
           messageVisibleToParticipant(
             eq(messages.conversationId, conversationParticipants.conversationId),
           ),
@@ -919,17 +909,6 @@ export class ConversationPgRepository implements ConversationRepository {
     const boundaryVisible = messageVisibleToParticipant(
       eq(messages.conversationId, conversationId),
     );
-    const hiddenForUser = notExists(
-      this.db
-        .select({ messageId: messageHiddenForUsers.messageId })
-        .from(messageHiddenForUsers)
-        .where(
-          and(
-            eq(messageHiddenForUsers.messageId, messages.id),
-            eq(messageHiddenForUsers.userId, conversationParticipants.userId),
-          ),
-        ),
-    );
     const rows = await this.db
       .select({ userId: conversationParticipants.userId })
       .from(conversationParticipants)
@@ -942,7 +921,7 @@ export class ConversationPgRepository implements ConversationRepository {
           eq(conversationParticipants.conversationId, conversationId),
           isNull(conversationParticipants.leftAt),
           boundaryVisible,
-          hiddenForUser,
+          messageNotHiddenForViewer(sql`${messages.id}`, sql`${conversationParticipants.userId}`),
         ),
       );
     if (rows.length > 0) return rows.map(({ userId }) => userId);
