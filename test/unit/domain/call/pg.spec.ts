@@ -259,18 +259,26 @@ describe("CallPgRepository", () => {
     expect(page.items).toHaveLength(1);
     expect(page.hasMore).toBe(false);
     const visibility = render(whereMock.mock.calls[0][0]);
-    expect(visibility.sql).toContain("message_hidden_for_users hidden");
+    expect(visibility.sql).toContain("call_history_hidden_for_users");
+    expect(visibility.sql).not.toContain("message_hidden_for_users");
     expect(visibility.params).toContain(callerId);
   });
 
-  it("checks whether a participant has hidden the call marker", async () => {
+  it("checks whether a participant has hidden the call in their Calls history", async () => {
     const { db, whereMock } = makeDb();
-    whereMock.mockReturnValueOnce(makeWhereResult([{ id: "event-1" }]));
+    whereMock.mockReturnValueOnce(makeWhereResult([{ callId }]));
     const repo = new CallPgRepository(db);
     await expect(repo.isHiddenForUser(callId, callerId)).resolves.toBe(true);
     const visibility = render(whereMock.mock.calls[0][0]);
     expect(visibility.params).toContain(callId);
     expect(visibility.params).toContain(callerId);
+  });
+
+  it("only reads history hides when no Calls hide exists", async () => {
+    const { db, whereMock } = makeDb();
+    whereMock.mockReturnValueOnce(makeWhereResult([]));
+    await expect(new CallPgRepository(db).isHiddenForUser(callId, callerId)).resolves.toBe(false);
+    expect(whereMock).toHaveBeenCalledOnce();
   });
 
   it("cleanupStaleCalls closes expired ringing and accepted calls", async () => {

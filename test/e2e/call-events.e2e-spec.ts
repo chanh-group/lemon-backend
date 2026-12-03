@@ -137,11 +137,18 @@ describe.skipIf(!localTestDatabase)("call timeline events on isolated PostgreSQL
     expect(JSON.stringify(toMessageResponse(marker!))).not.toContain("token");
   });
 
-  it("hides the card and its call history only for the participant who deleted it", async () => {
+  it("hides the card only in Message for the participant who deleted it", async () => {
     const [marker] = await db.select().from(messages).where(eq(messages.callId, callId));
     await messageRepo.hideForUser(marker!.id, callerId);
-    expect(await callRepo.isHiddenForUser(callId, callerId)).toBe(true);
-    expect((await callRepo.findCallsByUser(callerId, 10)).items).toHaveLength(0);
+    expect(await callRepo.isHiddenForUser(callId, callerId)).toBe(false);
+    expect((await callRepo.findCallsByUser(callerId, 10)).items.map((call) => call.id)).toContain(
+      callId,
+    );
+    expect(
+      (await callRepo.findCallsByConversation(conversationId, callerId, 10)).items.map(
+        (call) => call.id,
+      ),
+    ).toContain(callId);
     expect((await callRepo.findCallsByUser(calleeId, 10)).items).toHaveLength(1);
     expect(
       (await messageRepo.findTimeline(conversationId, callerId)).items.some(
