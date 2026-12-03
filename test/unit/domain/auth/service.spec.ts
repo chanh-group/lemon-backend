@@ -5,6 +5,7 @@ import { JwtConfig } from "../../../../src/domain/auth/jwt.js";
 import type { User } from "../../../../src/domain/user/schema.js";
 import { OTP_KEY_PREFIX } from "../../../../src/utils/cache/constants.js";
 import { CacheError } from "../../../../src/utils/cache/error.js";
+import { resetOtpKey, signupOtpKey } from "../../../../src/utils/cache/keys.js";
 import { MemoryCacheService } from "../../../../src/utils/cache/memory.js";
 import { BusinessError } from "../../../../src/utils/errors/business.js";
 import { SystemError } from "../../../../src/utils/errors/system.js";
@@ -183,6 +184,37 @@ describe("AuthService", () => {
   });
 
   describe("verifyOtp", () => {
+    it("verifies a reset OTP in its own namespace and leaves it available for reset", async () => {
+      const email = mockUser.email;
+      const resetKey = resetOtpKey(email);
+      const resetOtp = JSON.stringify({ code: "654321", attempts: 0 });
+      const signupOtp = JSON.stringify({ code: "123456", attempts: 0 });
+      await cacheStore.setRaw(resetKey, resetOtp, 120);
+      await cacheStore.setRaw(signupOtpKey(email), signupOtp, 120);
+
+      await expectBusinessError(
+        authService.verifyOtp({ email, otp: "123456", purpose: "reset" }),
+        "INVALID_OTP",
+      );
+      await expect(authService.verifyOtp({ email, otp: "654321", purpose: "reset" })).resolves.toBe(
+        true,
+      );
+      expect(await cacheStore.getRaw(resetKey)).not.toBeNull();
+
+      mockUserRepo.findByEmail.mockResolvedValueOnce(mockUser);
+      vi.spyOn(authService, "hashPassword").mockResolvedValueOnce("reset-hash");
+      await authService.forgotPasswordReset({
+        email,
+        otp: "654321",
+        newPassword: "NewPassword123",
+      });
+
+      expect(await cacheStore.getRaw(resetKey)).toBeNull();
+      expect(await cacheStore.getRaw(signupOtpKey(email))).toBe(signupOtp);
+      expect(mockUserRepo.updatePasswordHash).toHaveBeenCalledWith(mockUser.id, "reset-hash");
+      expect(revokeAllMock).toHaveBeenCalledWith(mockUser.id);
+    });
+
     it("returns true when OTP code matches", async () => {
       await cacheStore.setRaw(
         `${OTP_KEY_PREFIX}verify@example.com`,
@@ -541,6 +573,35 @@ describe("AuthService", () => {
           lang: "vi",
         }),
       );
+    });
+
+    it("replaces a reset OTP and clears its previous failed attempts when requested again", async () => {
+      const email = mockUser.email;
+      const previousCode = "000000";
+      const key = resetOtpKey(email);
+      await cacheStore.setRaw(key, JSON.stringify({ code: previousCode, attempts: 4 }), 120);
+      mockUserRepo.findByEmail.mockResolvedValueOnce(mockUser);
+
+      await authService.forgotPasswordOtp({ email }, "vi");
+
+      const data = JSON.parse((await cacheStore.getRaw(key)) ?? "{}") as {
+        code: string;
+        attempts: number;
+      };
+      expect(data).toEqual({ code: expect.stringMatching(/^\d{6}$/), attempts: 0 });
+      expect(mockMailService.sendOtp).toHaveBeenCalledWith({
+        to: email,
+        code: data.code,
+        purpose: "reset",
+        lang: "vi",
+      });
+      await expectBusinessError(
+        authService.verifyOtp({ email, otp: previousCode, purpose: "reset" }),
+        "INVALID_OTP",
+      );
+      await expect(
+        authService.verifyOtp({ email, otp: data.code, purpose: "reset" }),
+      ).resolves.toBe(true);
     });
 
     it("resets password and revokes all sessions on valid OTP", async () => {

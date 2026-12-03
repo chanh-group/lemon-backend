@@ -6,6 +6,7 @@ import type { App } from "supertest/types.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthController } from "../../../../src/domain/auth/controller.js";
 import { RATE_LIMITER } from "../../../../src/domain/auth/constants.js";
+import { ErrorFilter } from "../../../../src/middleware/error-filter.js";
 import { MemoryRateLimiter } from "../../../../src/middleware/ratelimit.js";
 import { AuthService } from "../../../../src/domain/auth/service.js";
 import { UserService } from "../../../../src/domain/user/service.js";
@@ -274,7 +275,7 @@ describe("AuthController", () => {
       );
       expect(res).toEqual({
         success: true,
-        message: "Đã gửi mã OTP",
+        message: "Đã tiếp nhận yêu cầu gửi mã OTP",
       });
     });
 
@@ -425,6 +426,7 @@ describe("AuthController", () => {
       }).compile();
 
       app = moduleRef.createNestApplication();
+      app.useGlobalFilters(new ErrorFilter());
       app.useGlobalPipes(standardSchemaPipe());
       await app.init();
     });
@@ -433,18 +435,62 @@ describe("AuthController", () => {
       await app.close();
     });
 
-    it("resolves @Lang() to vi when no accept-language header is sent", async () => {
+    it.each(["signup", "reset"])("returns the verification result for %s", async (purpose) => {
       httpAuthService.verifyOtp.mockResolvedValueOnce(true);
 
       const response = await request(app.getHttpServer())
         .post("/auth/verify-otp")
-        .send({ email: "lemon@example.com", otp: "123456", purpose: "signup" })
+        .send({ email: "lemon@example.com", otp: "123456", purpose })
         .expect(200);
 
       expect(response.body).toEqual({
         success: true,
         message: "Mã OTP hợp lệ",
         data: { valid: true },
+      });
+      expect(httpAuthService.verifyOtp).toHaveBeenLastCalledWith({
+        email: "lemon@example.com",
+        otp: "123456",
+        purpose,
+      });
+    });
+
+    it("counts DTO-invalid requests and incorrect codes toward the reset IP limit", async () => {
+      const limiter = new MemoryRateLimiter();
+      httpRateLimiter.checkIpLimit.mockClear();
+      httpAuthService.forgotPasswordReset.mockClear();
+      httpAuthService.forgotPasswordReset.mockRejectedValueOnce(new BusinessError("INVALID_OTP"));
+      const payload = {
+        email: "LEMON@example.com",
+        otp: "654321",
+        newPassword: "NewPassword#123",
+      };
+      const sendReset = (body: object) =>
+        request(app.getHttpServer()).post("/auth/forgot-password/reset").send(body);
+
+      await httpRateLimiter.checkIpLimit.withImplementation(
+        limiter.checkIpLimit.bind(limiter),
+        async () => {
+          for (let count = 0; count < 9; count += 1) {
+            await sendReset({}).expect(422);
+          }
+          const invalid = await sendReset(payload).expect(400);
+          expect(invalid.body.code).toBe("INVALID_OTP");
+          const limited = await sendReset(payload).expect(429);
+          expect(limited.body.code).toBe("TOO_MANY_REQUESTS");
+        },
+      );
+
+      expect(httpRateLimiter.checkIpLimit).toHaveBeenCalledTimes(11);
+      expect(httpRateLimiter.checkIpLimit).toHaveBeenLastCalledWith(
+        "forgot-password-reset",
+        expect.any(String),
+        10,
+        60,
+      );
+      expect(httpAuthService.forgotPasswordReset).toHaveBeenCalledExactlyOnceWith({
+        ...payload,
+        email: "lemon@example.com",
       });
     });
 

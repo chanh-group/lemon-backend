@@ -31,6 +31,7 @@
   "NOTE_NOT_FOUND": "Note does not exist or has expired",
   "NOTE_EMPTY_CONTENT": "Note content cannot be empty",
   "OTP_SENT": "OTP sent",
+  "FORGOT_OTP_REQUEST_ACCEPTED": "OTP request received",
   "OTP_VERIFIED": "OTP is valid",
   "USER_CREATED": "User created successfully",
   "SIGNED_IN": "Signed in successfully",

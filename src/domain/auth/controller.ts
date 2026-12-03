@@ -8,6 +8,7 @@ import {
   Post,
   Req,
   Res,
+  UseGuards,
 } from "@nestjs/common";
 import type { Request, Response } from "express";
 import { CurrentUser, Lang, Public } from "../../utils/decorators.js";
@@ -58,6 +59,7 @@ import type {
   VerifyOtpDto,
 } from "./dto/request.js";
 import { AuthService } from "./service.js";
+import { PasswordResetRateLimitGuard } from "./guards/password-reset.js";
 
 /** Refresh chỉ lấy từ cookie httpOnly — không nhận header (tránh XSS đọc/gửi token). */
 function extractRefreshToken(req: Request): string | undefined {
@@ -235,11 +237,12 @@ export class AuthController {
       throw new BusinessError("TOO_MANY_REQUESTS");
     }
     await this.authService.forgotPasswordOtp(body, lang);
-    return messageOnly(t("OTP_SENT", lang));
+    return messageOnly(t("FORGOT_OTP_REQUEST_ACCEPTED", lang));
   }
 
   @Public()
   @Post("forgot-password/reset")
+  @UseGuards(PasswordResetRateLimitGuard)
   @HttpCode(HttpStatus.OK)
   async forgotPasswordReset(
     @Body({ schema: forgotPasswordResetSchema }) body: ForgotPasswordResetDto,
