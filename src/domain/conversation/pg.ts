@@ -118,7 +118,7 @@ function visibleFallback(scope: VisibilityScope) {
     UNION ALL
     SELECT ${MESSAGE_REVOKED_PREVIEW_TOKEN} AS preview, t.sender_id, t.created_at, t.id
       FROM message_tombstones t WHERE ${scope.eligibleTombstoneIds}
-  ) feed WHERE ${scope.hiddenLastMessage} AND NOT ${scope.hiddenBoundary}
+  ) feed WHERE ${scope.hiddenLastMessage} AND (${scope.hiddenBoundary}) IS NOT TRUE
     ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1)`;
 }
 

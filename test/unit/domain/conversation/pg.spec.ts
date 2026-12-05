@@ -926,6 +926,9 @@ describe("ConversationPgRepository.findById", () => {
     expect(fallback.sql).not.toContain("'[message-revoked]'");
     expect(fallback.sql).not.toContain("'[story-reaction]'");
     expect(fallback.sql).not.toContain("'[attachment]'");
+    // NULL-safe skip guard: a NULL hiddenBoundary must not suppress the fallback
+    // (the outer CASE treats NULL like false and reads the fallback columns).
+    expect(fallback.sql).toContain("IS NOT TRUE");
   });
 });
 
