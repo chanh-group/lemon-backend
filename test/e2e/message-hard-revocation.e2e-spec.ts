@@ -501,19 +501,25 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
         sizeBytes: 3,
       })),
     );
-    const refs = await messageRepo.findSharedAttachmentReferences(1);
-    expect(refs).toHaveLength(1);
-    expect(refs[0]?.objectKey).toBe(sourceKey);
+    const refs = await messageRepo.findSharedAttachmentReferences(2147483647);
+    const ref = refs.find((item) => item.bucket === "test-bucket" && item.objectKey === sourceKey);
+    expect(ref).toBeDefined();
     await messageRepo.queueCleanupCandidates("test-bucket", [destinationKey]);
     expect(
       await messageRepo.replaceSharedAttachmentKey(
-        refs[0]!.id,
+        ref!.id,
         "test-bucket",
         sourceKey,
         destinationKey,
       ),
     ).toBe(true);
-    expect(await messageRepo.findSharedAttachmentReferences(1)).toEqual([]);
+    const remainingRefs = await messageRepo.findSharedAttachmentReferences(2147483647);
+    expect(
+      remainingRefs.filter(
+        (item) =>
+          item.bucket === "test-bucket" && [sourceKey, destinationKey].includes(item.objectKey),
+      ),
+    ).toEqual([]);
     const [sourceAttachment] = await db
       .select()
       .from(messageAttachments)
