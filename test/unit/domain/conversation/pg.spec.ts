@@ -2078,6 +2078,25 @@ describe("ConversationPgRepository.findUserConversations", () => {
     ]);
   });
 
+  it("keeps paging alive when every enriched row was dropped", async () => {
+    const { db, chain } = makeInboxDb();
+    const secondRow = { ...inboxDirectRow, id: convRow.id };
+    chain.limitMock
+      .mockResolvedValueOnce([inboxDirectRow, secondRow])
+      .mockResolvedValueOnce([]) // details: nothing survived enrichment
+      .mockResolvedValueOnce([]) // member counts
+      .mockResolvedValueOnce([]); // partners
+    const repo = new ConversationPgRepository(db);
+
+    const result = await repo.findUserConversations(userAId, 1);
+
+    expect(result.items).toEqual([]);
+    // The scan consumed a full page; the cursor must keep its position or the
+    // remaining conversations become unreachable.
+    expect(result.nextCursor).toBe(inboxDirectRow.id);
+    expect(result.hasMore).toBe(true);
+  });
+
   it("trims the page to the limit and exposes the next cursor", async () => {
     const { db, chain } = makeInboxDb();
     const secondRow = { ...inboxDirectRow, id: convRow.id };

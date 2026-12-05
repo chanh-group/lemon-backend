@@ -1273,11 +1273,12 @@ export class ConversationPgRepository implements ConversationRepository {
       ];
     });
 
-    const lastItem = items.at(-1);
+    // Cursor tracks the scan position (toCursorPage), not the delivered rows:
+    // enrichment may drop rows, but the next page must resume after the whole
+    // scanned page or dropped tail rows would stall pagination.
     return {
       ...page,
       items,
-      ...(page.hasMore ? { nextCursor: lastItem?.id, hasMore: Boolean(lastItem) } : {}),
     };
   }
 
