@@ -1159,16 +1159,8 @@ export class ConversationPgRepository implements ConversationRepository {
         title: conversations.title,
         avatarUrl: conversations.avatarUrl,
         myRole: conversationParticipants.role,
-        memberCount: sql<number>`(SELECT count(*)::int FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.left_at IS NULL)`,
-        lastMessagePreview: visiblePreview(userId),
-        lastMessageSenderId: visibleSenderId(userId),
-        lastMessageSender: {
-          id: lastSender.id,
-          username: lastSender.username,
-          fullName: lastSender.fullName,
-          avatarUrl: lastSender.avatarUrl,
-        },
-        lastMessageAt: visibleMessageAt(userId),
+        lastMessagePreview: sql<string | null>`NULL`,
+        lastMessageAt: sql<Date | null>`NULL`,
         createdAt: conversations.createdAt,
         lastReadMessageId: conversationParticipants.lastReadMessageId,
         unreadRevision: sql<string>`${conversations.unreadRevision}::text`,
@@ -1176,48 +1168,117 @@ export class ConversationPgRepository implements ConversationRepository {
       })
       .from(conversationParticipants)
       .innerJoin(conversations, eq(conversationParticipants.conversationId, conversations.id))
-      .leftJoin(messages, eq(conversations.lastMessageId, messages.id))
-      .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(userId)))
       .where(and(...conditions))
       .orderBy(desc(activityOrder), desc(conversations.id))
       .limit(limit + 1);
     const page = toCursorPage(convRows, limit, (conversation) => conversation.id);
     if (page.items.length === 0) return page;
 
+    const pageIds = page.items.map((conv) => conv.id);
     const directIds = page.items.filter((conv) => conv.kind === "DIRECT").map((conv) => conv.id);
-    if (directIds.length === 0) {
-      return {
-        ...page,
-        items: page.items.map((conv) => ({ ...conv, lastReadMessageId: conv.lastReadMessageId })),
-      };
-    }
 
-    // Fetch partners in one query for the paginated direct conversations.
-    const otherParticipants = await this.db
-      .select({
-        conversationId: conversationParticipants.conversationId,
-        user: {
-          id: users.id,
-          username: users.username,
-          fullName: users.fullName,
-          avatarUrl: users.avatarUrl,
-        },
-      })
-      .from(conversationParticipants)
-      .innerJoin(users, eq(conversationParticipants.userId, users.id))
-      .where(
-        and(
-          inArray(conversationParticipants.conversationId, directIds),
-          ne(conversationParticipants.userId, userId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      );
+    // Enrich only the selected page. In particular, fallback visibility queries
+    // must not run for every conversation in the inbox before LIMIT is applied.
+    const [details, memberCounts, otherParticipants] = await Promise.all([
+      this.db
+        .select({
+          id: conversations.id,
+          lastMessagePreview: visiblePreview(userId),
+          lastMessageSenderId: visibleSenderId(userId),
+          lastMessageSender: {
+            id: lastSender.id,
+            username: lastSender.username,
+            fullName: lastSender.fullName,
+            avatarUrl: lastSender.avatarUrl,
+          },
+          lastMessageAt: visibleMessageAt(userId),
+        })
+        .from(conversations)
+        .innerJoin(
+          conversationParticipants,
+          and(
+            eq(conversationParticipants.conversationId, conversations.id),
+            eq(conversationParticipants.userId, userId),
+            isNull(conversationParticipants.leftAt),
+          ),
+        )
+        .leftJoin(messages, eq(conversations.lastMessageId, messages.id))
+        .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(userId)))
+        .where(and(inArray(conversations.id, pageIds), isNull(conversations.deletedAt))),
+      this.db
+        .select({
+          conversationId: conversationParticipants.conversationId,
+          memberCount: sql<number>`count(*)::int`,
+        })
+        .from(conversationParticipants)
+        .where(
+          and(
+            inArray(conversationParticipants.conversationId, pageIds),
+            isNull(conversationParticipants.leftAt),
+            sql`EXISTS (
+              SELECT 1 FROM conversation_participants viewer
+              WHERE viewer.conversation_id = conversation_participants.conversation_id
+                AND viewer.user_id = ${userId}::uuid
+                AND viewer.left_at IS NULL
+            )`,
+          ),
+        )
+        .groupBy(conversationParticipants.conversationId),
+      directIds.length === 0
+        ? Promise.resolve([])
+        : this.db
+            .select({
+              conversationId: conversationParticipants.conversationId,
+              user: {
+                id: users.id,
+                username: users.username,
+                fullName: users.fullName,
+                avatarUrl: users.avatarUrl,
+              },
+            })
+            .from(conversationParticipants)
+            .innerJoin(
+              partnerParticipants,
+              and(
+                eq(partnerParticipants.conversationId, conversationParticipants.conversationId),
+                ne(partnerParticipants.userId, userId),
+                isNull(partnerParticipants.leftAt),
+              ),
+            )
+            .innerJoin(users, eq(partnerParticipants.userId, users.id))
+            .where(
+              and(
+                inArray(conversationParticipants.conversationId, directIds),
+                eq(conversationParticipants.userId, userId),
+                isNull(conversationParticipants.leftAt),
+              ),
+            ),
+    ]);
 
+    const detailMap = new Map(details.map((detail) => [detail.id, detail]));
+    const memberCountMap = new Map(
+      memberCounts.map((row) => [row.conversationId, row.memberCount]),
+    );
     const partnerMap = new Map(otherParticipants.map((p) => [p.conversationId, p.user]));
+    const items = page.items.flatMap((conv) => {
+      const detailsForConversation = detailMap.get(conv.id);
+      if (!detailsForConversation) return [];
+      return [
+        {
+          ...conv,
+          ...detailsForConversation,
+          memberCount: memberCountMap.get(conv.id) ?? 0,
+          ...(conv.kind === "DIRECT" ? { partner: partnerMap.get(conv.id) } : {}),
+        },
+      ];
+    });
 
+    // Cursor tracks the scan position (toCursorPage), not the delivered rows:
+    // enrichment may drop rows, but the next page must resume after the whole
+    // scanned page or dropped tail rows would stall pagination.
     return {
       ...page,
-      items: page.items.map((conv) => ({ ...conv, partner: partnerMap.get(conv.id) })),
+      items,
     };
   }
 
@@ -1540,47 +1601,55 @@ export class ConversationPgRepository implements ConversationRepository {
     userId: string,
   ): Promise<Map<string, number>> {
     if (conversationIds.length === 0) return new Map();
-    const rows = await this.db
-      .select({
-        conversationId: messages.conversationId,
-        count: sql<number>`count(*)::int`,
-      })
-      .from(messages)
-      .innerJoin(
-        conversationParticipants,
-        and(
-          eq(conversationParticipants.conversationId, messages.conversationId),
-          eq(conversationParticipants.userId, userId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .where(
-        and(
-          inArray(messages.conversationId, conversationIds),
-          isNull(messages.deletedAt),
-          ne(messages.kind, "CALL"),
-          ne(messages.senderId, userId),
-          sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
-          messageVisibleToParticipant(
-            eq(messages.conversationId, conversationParticipants.conversationId),
-          ),
-          or(
-            isNull(conversationParticipants.lastReadMessageId),
-            and(
-              // Sargable pre-filter so the (conversation_id, created_at) index can range-scan;
-              // the ROW tie-break below keeps the counted rows byte-identical (>= because
-              // rows sharing the last read's created_at but with a greater id still count).
-              sql`${conversationParticipants.lastReadMessageCreatedAt} IS NOT NULL`,
+    const requestedIds = sql.join(
+      conversationIds.map((conversationId) => sql`(${conversationId}::uuid)`),
+      sql`, `,
+    );
+    const unreadMessageFilters = and(
+      isNull(messages.deletedAt),
+      ne(messages.kind, "CALL"),
+      ne(messages.senderId, userId),
+      sql`NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = ${messages.id} AND h.user_id = ${userId}::uuid)`,
+      messageVisibleToParticipant(
+        eq(messages.conversationId, conversationParticipants.conversationId),
+      ),
+    );
+    const { rows } = await this.db.execute<{ conversationId: string; count: number }>(sql`
+      SELECT conversation_participants.conversation_id AS "conversationId", unread.count
+      FROM (VALUES ${requestedIds}) AS requested(conversation_id)
+      INNER JOIN conversation_participants
+        ON conversation_participants.conversation_id = requested.conversation_id
+        AND conversation_participants.user_id = ${userId}::uuid
+        AND conversation_participants.left_at IS NULL
+      CROSS JOIN LATERAL (
+        SELECT count(*)::int AS count
+        FROM (
+          SELECT messages.id
+          FROM messages
+          WHERE
+            ${and(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+              isNull(conversationParticipants.lastReadMessageId),
+              unreadMessageFilters,
+            )}
+          UNION ALL
+          SELECT messages.id
+          FROM messages
+          WHERE
+            ${and(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+              sql`${conversationParticipants.lastReadMessageId} IS NOT NULL`,
               sql`${messages.createdAt} >= ${conversationParticipants.lastReadMessageCreatedAt}`,
               sql`ROW(${messages.createdAt}, ${messages.id}) > ROW(
                 ${conversationParticipants.lastReadMessageCreatedAt},
                 ${conversationParticipants.lastReadMessageId}
               )`,
-            ),
-          ),
-        ),
-      )
-      .groupBy(messages.conversationId);
+              unreadMessageFilters,
+            )}
+        ) unread_messages
+      ) unread
+      WHERE unread.count > 0
+    `);
     return new Map(rows.map((row) => [row.conversationId, Number(row.count)]));
   }
 

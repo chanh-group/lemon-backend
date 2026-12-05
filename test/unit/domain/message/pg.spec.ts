@@ -634,10 +634,26 @@ describe("MessagePgRepository.findTimeline", () => {
     expect(page.sql).toContain("message_tombstones");
     expect(page.sql).toContain("message_hidden_for_users");
     expect(page.sql).toContain("history_boundary_created_at");
-    expect(page.sql).toContain("ROW(feed.created_at, feed.id) <");
-    expect(page.sql).toContain("ROW(feed.created_at, feed.id) >");
+    expect(page.sql).toContain("ROW(m.created_at, m.id) <");
+    expect(page.sql).toContain("ROW(t.created_at, t.id) <");
+    expect(page.sql).toContain("ROW(m.created_at, m.id) >");
+    expect(page.sql).toContain("ROW(t.created_at, t.id) >");
+    expect(page.sql.indexOf("ROW(m.created_at, m.id) <")).toBeLessThan(
+      page.sql.indexOf("UNION ALL"),
+    );
+    expect(page.sql.indexOf("ROW(t.created_at, t.id) <")).toBeGreaterThan(
+      page.sql.indexOf("UNION ALL"),
+    );
+    expect(page.sql.indexOf("ORDER BY m.created_at ASC, m.id ASC")).toBeLessThan(
+      page.sql.indexOf("UNION ALL"),
+    );
+    expect(page.sql.indexOf("ORDER BY t.created_at ASC, t.id ASC")).toBeGreaterThan(
+      page.sql.indexOf("UNION ALL"),
+    );
     expect(page.sql).toContain("ORDER BY feed.created_at ASC, feed.id ASC");
-    expect(page.params).toContain(11);
+    expect(page.sql.match(/LIMIT \$\d+/g)).toHaveLength(3);
+    expect(page.params.filter((param) => param === 11)).toHaveLength(3);
+    expect(page.sql).not.toContain("ROW(feed.created_at, feed.id)");
   });
 
   it("clamps requested page size and over-fetches to detect more rows", async () => {
