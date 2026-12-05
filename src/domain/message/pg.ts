@@ -462,9 +462,33 @@ export class MessagePgRepository implements MessageRepository {
       const afterTombstoneClause = after
         ? sql`AND ROW(t.created_at, t.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
         : sql``;
-      const order = after ? sql`ASC` : sql`DESC`;
-      const page = await tx.execute<{ id: string; source: "message" | "tombstone" }>(sql`
-      SELECT feed.id, feed.source FROM (
+      const order = after ? sql`ASC NULLS FIRST` : sql`DESC NULLS LAST`;
+      const page = await tx.execute<{
+        id: string;
+        source: "message" | "tombstone";
+        message_id: string | null;
+        message_conversation_id: string | null;
+        message_sender_id: string | null;
+        message_kind: Message["kind"] | null;
+        message_body: string | null;
+        message_reply_to_id: string | null;
+        message_story_id: string | null;
+        message_call_id: string | null;
+        message_story_preview: Message["storyPreview"] | null;
+        message_client_msg_id: string | null;
+        message_is_forwarded: boolean | null;
+        message_edited_at: Date | null;
+        message_deleted_at: Date | null;
+        message_created_at: Date | null;
+        tombstone_id: string | null;
+        tombstone_conversation_id: string | null;
+        tombstone_sender_id: string | null;
+        tombstone_kind: Message["kind"] | null;
+        tombstone_created_at: Date | null;
+        tombstone_deleted_at: Date | null;
+      }>(sql`
+      WITH feed AS (
+        SELECT feed.id, feed.created_at, feed.source FROM (
         (SELECT m.id, m.created_at, 'message'::text AS source
         FROM messages m JOIN conversation_participants cp
           ON cp.conversation_id = m.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
@@ -493,30 +517,72 @@ export class MessagePgRepository implements MessageRepository {
       ) feed
       ORDER BY feed.created_at ${order}, feed.id ${order}
       LIMIT ${queryLimit + 1}
+      )
+      SELECT feed.id, feed.source,
+        m.id AS message_id,
+        m.conversation_id AS message_conversation_id,
+        m.sender_id AS message_sender_id,
+        m.kind AS message_kind,
+        m.body AS message_body,
+        m.reply_to_id AS message_reply_to_id,
+        m.story_id AS message_story_id,
+        m.call_id AS message_call_id,
+        m.story_preview AS message_story_preview,
+        m.client_msg_id AS message_client_msg_id,
+        m.is_forwarded AS message_is_forwarded,
+        m.edited_at AS message_edited_at,
+        m.deleted_at AS message_deleted_at,
+        m.created_at AS message_created_at,
+        t.id AS tombstone_id,
+        t.conversation_id AS tombstone_conversation_id,
+        t.sender_id AS tombstone_sender_id,
+        t.kind AS tombstone_kind,
+        t.created_at AS tombstone_created_at,
+        t.deleted_at AS tombstone_deleted_at
+      FROM feed
+      LEFT JOIN messages m ON feed.source = 'message' AND m.id = feed.id
+      LEFT JOIN message_tombstones t ON feed.source = 'tombstone' AND t.id = feed.id
+      ORDER BY feed.created_at ${order}, feed.id ${order}
     `);
       const pageRows = page.rows;
       const hasMore = pageRows.length > queryLimit;
       const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
-      const liveIds = selected.filter((row) => row.source === "message").map((row) => row.id);
-      const tombstoneIds = selected
-        .filter((row) => row.source === "tombstone")
-        .map((row) => row.id);
-      const liveRows = liveIds.length
-        ? await tx.select().from(messages).where(inArray(messages.id, liveIds))
-        : [];
-      const tombstoneRows = tombstoneIds.length
-        ? await tx
-            .select()
-            .from(messageTombstones)
-            .where(inArray(messageTombstones.id, tombstoneIds))
-        : [];
-      const byId = new Map<string, Message>([
-        ...liveRows.map((row) => [row.id, row] as const),
-        ...tombstoneRows.map((row) => [row.id, revokedMessage(row)] as const),
-      ]);
       const items = selected.flatMap((row) => {
-        const message = byId.get(row.id);
-        return message ? [message] : [];
+        if (row.message_id) {
+          return [
+            {
+              id: row.message_id,
+              conversationId: row.message_conversation_id!,
+              senderId: row.message_sender_id!,
+              kind: row.message_kind!,
+              body: row.message_body,
+              replyToId: row.message_reply_to_id,
+              storyId: row.message_story_id,
+              callId: row.message_call_id,
+              storyPreview: row.message_story_preview,
+              clientMsgId: row.message_client_msg_id,
+              isForwarded: row.message_is_forwarded!,
+              editedAt: row.message_edited_at,
+              deletedAt: row.message_deleted_at,
+              createdAt: row.message_created_at!,
+            } satisfies Message,
+          ];
+        }
+        if (row.tombstone_id) {
+          return [
+            revokedMessage({
+              id: row.tombstone_id,
+              conversationId: row.tombstone_conversation_id!,
+              senderId: row.tombstone_sender_id!,
+              kind: row.tombstone_kind!,
+              clientMsgId: null,
+              contentCategory: "UNKNOWN",
+              createdAt: row.tombstone_created_at!,
+              deletedAt: row.tombstone_deleted_at!,
+            }),
+          ];
+        }
+        return [];
       });
       const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
 
@@ -556,7 +622,24 @@ export class MessagePgRepository implements MessageRepository {
         .from(messageReactions)
         .where(inArray(messageReactions.messageId, messageIds));
       const callRows =
-        callIds.length > 0 ? await tx.select().from(calls).where(inArray(calls.id, callIds)) : [];
+        callIds.length > 0
+          ? await tx
+              .select({
+                id: calls.id,
+                conversationId: calls.conversationId,
+                callerId: calls.callerId,
+                calleeId: calls.calleeId,
+                media: calls.media,
+                status: calls.status,
+                startedAt: calls.startedAt,
+                answeredAt: calls.answeredAt,
+                endedAt: calls.endedAt,
+                endReason: calls.endReason,
+                durationSecs: calls.durationSecs,
+              })
+              .from(calls)
+              .where(inArray(calls.id, callIds))
+          : [];
 
       const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
       for (const att of attachmentRows) {
