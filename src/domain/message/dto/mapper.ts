@@ -169,11 +169,3 @@ export async function toMessageTimelineAsync(
     hasMore: result.hasMore,
   };
 }
-
-export function toMessageTimeline(result: MessageTimelineResult): MessageTimelineResponse {
-  return {
-    items: result.items.map((m) => toMessageResponse(m)),
-    ...(result.nextCursor !== undefined && { nextCursor: result.nextCursor }),
-    hasMore: result.hasMore,
-  };
-}

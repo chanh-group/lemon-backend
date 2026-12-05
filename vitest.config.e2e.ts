@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       // Each spec boots a full AppModule with its own DB pool; the shared
       // Neon pooler caps total clients, so run files one at a time.
       fileParallelism: false,
-      env,
+      env: { ...env, ...process.env },
       server: {
         deps: {
           inline: ["zod"],

@@ -23,13 +23,28 @@ function makeSelectChain() {
   const whereMock = vi.fn<(condition: SQL) => unknown>(() => ({ limit: limitMock }));
   const innerJoinMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
   const leftJoinMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
-  const joinChain = { where: whereMock, innerJoin: innerJoinMock, leftJoin: leftJoinMock };
+  const leftJoinLateralMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
+  const joinChain = {
+    where: whereMock,
+    innerJoin: innerJoinMock,
+    leftJoin: leftJoinMock,
+    leftJoinLateral: leftJoinLateralMock,
+  };
   innerJoinMock.mockReturnValue(joinChain);
   leftJoinMock.mockReturnValue(joinChain);
+  leftJoinLateralMock.mockReturnValue(joinChain);
   const fromMock = vi.fn(() => joinChain);
   const selectMock = vi.fn(() => ({ from: fromMock }));
 
-  return { selectMock, fromMock, whereMock, innerJoinMock, leftJoinMock, limitMock };
+  return {
+    selectMock,
+    fromMock,
+    whereMock,
+    innerJoinMock,
+    leftJoinMock,
+    leftJoinLateralMock,
+    limitMock,
+  };
 }
 
 function makeDb() {
@@ -116,9 +131,16 @@ function makeTxSelect() {
   }));
   const innerJoinMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
   const leftJoinMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
-  const joinChain = { where: whereMock, innerJoin: innerJoinMock, leftJoin: leftJoinMock };
+  const leftJoinLateralMock = vi.fn<(table: unknown, condition: SQL) => unknown>();
+  const joinChain = {
+    where: whereMock,
+    innerJoin: innerJoinMock,
+    leftJoin: leftJoinMock,
+    leftJoinLateral: leftJoinLateralMock,
+  };
   innerJoinMock.mockReturnValue(joinChain);
   leftJoinMock.mockReturnValue(joinChain);
+  leftJoinLateralMock.mockReturnValue(joinChain);
   const fromMock = vi.fn<(table: unknown) => unknown>(() => joinChain);
   const selectMock = vi.fn<(columns?: unknown) => unknown>(() => ({ from: fromMock }));
 
@@ -128,6 +150,7 @@ function makeTxSelect() {
     whereMock,
     innerJoinMock,
     leftJoinMock,
+    leftJoinLateralMock,
     forMock,
     orderByMock,
     groupByMock,
@@ -891,20 +914,18 @@ describe("ConversationPgRepository.findById", () => {
 
     await repo.findById(convRow.id, userAId);
 
-    const projection = (dbSelect.selectMock.mock.calls as unknown as [Record<string, SQL>][])[0][0];
-    const preview = render(projection.lastMessagePreview);
-    expect(preview.params).toEqual(
+    const fallback = render(dbSelect.leftJoinLateralMock.mock.calls[0][0] as SQL);
+    expect(fallback.params).toEqual(
       expect.arrayContaining([
         MESSAGE_REVOKED_PREVIEW_TOKEN,
         STORY_REACTION_PREVIEW_TOKEN,
         ATTACHMENT_PREVIEW_TOKEN,
         userAId,
-        userAId,
       ]),
     );
-    expect(preview.sql).not.toContain("'[message-revoked]'");
-    expect(preview.sql).not.toContain("'[story-reaction]'");
-    expect(preview.sql).not.toContain("'[attachment]'");
+    expect(fallback.sql).not.toContain("'[message-revoked]'");
+    expect(fallback.sql).not.toContain("'[story-reaction]'");
+    expect(fallback.sql).not.toContain("'[attachment]'");
   });
 });
 
@@ -1996,8 +2017,8 @@ describe("ConversationPgRepository.findUserConversations", () => {
     lastMessageSenderId: null,
     lastMessageSender: null,
     lastMessageAt: null,
+    memberCount: 2,
   };
-  const inboxMemberCount = { conversationId: inboxDirectRow.id, memberCount: 2 };
 
   function makeInboxDb() {
     const chain = makeTxSelect();
@@ -2010,10 +2031,6 @@ describe("ConversationPgRepository.findUserConversations", () => {
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, inboxGroupRow])
       .mockResolvedValueOnce([inboxDetails, { ...inboxDetails, id: inboxGroupRow.id }])
-      .mockResolvedValueOnce([
-        inboxMemberCount,
-        { ...inboxMemberCount, conversationId: inboxGroupRow.id },
-      ])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
@@ -2040,7 +2057,7 @@ describe("ConversationPgRepository.findUserConversations", () => {
       'COALESCE("conversations"."last_message_at", "conversations"."created_at") desc',
     );
     expect(order[1]).toContain('"conversations"."id"');
-    const partnerWhere = render(chain.whereMock.mock.calls[3][0]);
+    const partnerWhere = render(chain.whereMock.mock.calls[2][0]);
     expect(partnerWhere.sql).toContain('"conversation_participants"."conversation_id" in');
     expect(partnerWhere.sql).toContain('"conversation_participants"."user_id" =');
     expect(partnerWhere.sql).toContain('"conversation_participants"."left_at" is null');
@@ -2051,12 +2068,23 @@ describe("ConversationPgRepository.findUserConversations", () => {
     const detailJoin = render(chain.innerJoinMock.mock.calls[1][1] as SQL);
     expect(detailJoin.sql).toContain('"conversation_participants"."user_id" =');
     expect(detailJoin.sql).toContain('"conversation_participants"."left_at" is null');
-    expect(chain.groupByMock).toHaveBeenCalledWith(conversationParticipants.conversationId);
-    const memberWhere = render(chain.whereMock.mock.calls[2][0]);
-    expect(memberWhere.sql).toContain('"conversation_participants"."conversation_id" in');
-    expect(memberWhere.sql).toContain('"conversation_participants"."left_at" is null');
-    expect(memberWhere.sql).toContain("EXISTS");
-    expect(memberWhere.params).toEqual([inboxDirectRow.id, inboxGroupRow.id, userAId]);
+    expect(chain.leftJoinLateralMock).toHaveBeenCalledTimes(1);
+    const fallback = render(chain.leftJoinLateralMock.mock.calls[0][0] as SQL);
+    expect(fallback.sql.match(/FROM messages m/g)).toHaveLength(1);
+    expect(fallback.sql.match(/FROM message_tombstones t/g)).toHaveLength(1);
+    expect(fallback.sql).toContain("message_hidden_for_users");
+    expect(fallback.sql).toContain("history_boundary");
+    expect(fallback.sql).toContain("m.kind <> 'CALL'");
+    const detailProjection = render(
+      (chain.selectMock.mock.calls[1][0] as { memberCount: SQL }).memberCount,
+    );
+    expect(detailProjection.sql).toContain("active_member_counts.member_count");
+    const memberCounts = render(chain.leftJoinMock.mock.calls[0][0] as SQL);
+    expect(memberCounts.sql).toContain("count(*)::int AS member_count");
+    expect(memberCounts.sql).toContain("GROUP BY cp.conversation_id");
+    expect(memberCounts.sql).toContain("viewer.user_id =");
+    expect(chain.leftJoinMock.mock.calls[0][1]).toBeDefined();
+    expect(chain.whereMock).toHaveBeenCalledTimes(3);
   });
 
   it("drops a page row when active membership disappeared before enrichment", async () => {
@@ -2064,10 +2092,6 @@ describe("ConversationPgRepository.findUserConversations", () => {
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, inboxGroupRow])
       .mockResolvedValueOnce([{ ...inboxDetails, id: inboxGroupRow.id }])
-      .mockResolvedValueOnce([
-        inboxMemberCount,
-        { ...inboxMemberCount, conversationId: inboxGroupRow.id },
-      ])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
@@ -2084,7 +2108,6 @@ describe("ConversationPgRepository.findUserConversations", () => {
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, secondRow])
       .mockResolvedValueOnce([]) // details: nothing survived enrichment
-      .mockResolvedValueOnce([]) // member counts
       .mockResolvedValueOnce([]); // partners
     const repo = new ConversationPgRepository(db);
 
@@ -2103,7 +2126,6 @@ describe("ConversationPgRepository.findUserConversations", () => {
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, secondRow])
       .mockResolvedValueOnce([inboxDetails])
-      .mockResolvedValueOnce([inboxMemberCount])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
@@ -2132,17 +2154,16 @@ describe("ConversationPgRepository.findUserConversations", () => {
     const { db, chain } = makeInboxDb();
     chain.limitMock
       .mockResolvedValueOnce([inboxGroupRow])
-      .mockResolvedValueOnce([{ ...inboxDetails, id: inboxGroupRow.id }])
-      .mockResolvedValueOnce([{ ...inboxMemberCount, conversationId: inboxGroupRow.id }]);
+      .mockResolvedValueOnce([{ ...inboxDetails, id: inboxGroupRow.id, memberCount: 1 }]);
     const repo = new ConversationPgRepository(db);
 
     const result = await repo.findUserConversations(userAId, 10);
 
     expect(result).toEqual({
-      items: [{ ...inboxGroupRow, ...inboxDetails, id: inboxGroupRow.id, memberCount: 2 }],
+      items: [{ ...inboxGroupRow, ...inboxDetails, id: inboxGroupRow.id, memberCount: 1 }],
       hasMore: false,
     });
-    expect(chain.selectMock).toHaveBeenCalledTimes(3);
+    expect(chain.selectMock).toHaveBeenCalledTimes(2);
   });
 
   it("starts after the cursor conversation when a cursor is provided", async () => {
@@ -2152,7 +2173,6 @@ describe("ConversationPgRepository.findUserConversations", () => {
       .mockResolvedValueOnce([{ activity: cursorAt }])
       .mockResolvedValueOnce([inboxDirectRow])
       .mockResolvedValueOnce([inboxDetails])
-      .mockResolvedValueOnce([inboxMemberCount])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
