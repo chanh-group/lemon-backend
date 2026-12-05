@@ -106,48 +106,39 @@ function visibilityScope(userId: string): VisibilityScope {
 }
 
 /** The last message the viewer can actually see, used when the stored preview is hidden. */
-function visibleFallback(scope: VisibilityScope, liveValue: SQL, revokedValue: SQL): SQL {
-  return sql`(SELECT feed.value FROM (
-    SELECT ${liveValue} AS value, m.created_at, m.id FROM messages m WHERE ${scope.eligibleMessageIds}
-    UNION ALL
-    SELECT ${revokedValue} AS value, t.created_at, t.id FROM message_tombstones t
-      WHERE ${scope.eligibleTombstoneIds}
-  ) feed ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1)`;
-}
-
-function visiblePreview(userId: string) {
-  const scope = visibilityScope(userId);
-  return sql<
-    string | null
-  >`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN (
-    ${visibleFallback(
-      scope,
-      sql`CASE
+function visibleFallback(scope: VisibilityScope) {
+  return sql`(SELECT feed.preview, feed.sender_id, feed.created_at FROM (
+    SELECT CASE
       WHEN m.deleted_at IS NOT NULL THEN ${MESSAGE_REVOKED_PREVIEW_TOKEN}
       WHEN m.kind = 'STORY_REACTION' THEN ${STORY_REACTION_PREVIEW_TOKEN}
       WHEN m.body IS NOT NULL AND m.body <> '' THEN left(m.body, ${MESSAGE_PREVIEW_LENGTH})
       ELSE ${ATTACHMENT_PREVIEW_TOKEN}
-    END`,
-      sql`${MESSAGE_REVOKED_PREVIEW_TOKEN}`,
-    )}
-  ) ELSE ${conversations.lastMessagePreview} END END`;
+    END AS preview, m.sender_id, m.created_at, m.id
+    FROM messages m WHERE ${scope.eligibleMessageIds}
+    UNION ALL
+    SELECT ${MESSAGE_REVOKED_PREVIEW_TOKEN} AS preview, t.sender_id, t.created_at, t.id
+      FROM message_tombstones t WHERE ${scope.eligibleTombstoneIds}
+  ) feed WHERE ${scope.hiddenLastMessage} AND (${scope.hiddenBoundary}) IS NOT TRUE
+    ORDER BY feed.created_at DESC, feed.id DESC LIMIT 1)`;
 }
 
-function visibleSenderId(userId: string) {
-  const scope = visibilityScope(userId);
-  return sql<
-    string | null
-  >`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN
-    ${visibleFallback(scope, sql`m.sender_id`, sql`t.sender_id`)}
-  ELSE COALESCE(${messages.senderId},
-    (SELECT t.sender_id FROM message_tombstones t WHERE t.id = ${conversations.lastMessageId})) END END`;
+function visiblePreview(scope: VisibilityScope) {
+  return sql<string | null>`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE
+    WHEN ${scope.hiddenLastMessage} THEN visible_fallback.preview
+    ELSE ${conversations.lastMessagePreview} END END`;
 }
 
-function visibleMessageAt(userId: string) {
-  const scope = visibilityScope(userId);
-  return sql<Date | null>`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE WHEN ${scope.hiddenLastMessage} THEN
-    ${visibleFallback(scope, sql`m.created_at`, sql`t.created_at`)}
-  ELSE ${conversations.lastMessageAt} END END`.mapWith(conversations.lastMessageAt);
+function visibleSenderId(scope: VisibilityScope) {
+  return sql<string | null>`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE
+    WHEN ${scope.hiddenLastMessage} THEN visible_fallback.sender_id
+    ELSE COALESCE(${messages.senderId},
+      (SELECT t.sender_id FROM message_tombstones t WHERE t.id = ${conversations.lastMessageId})) END END`;
+}
+
+function visibleMessageAt(scope: VisibilityScope) {
+  return sql<Date | null>`CASE WHEN ${scope.hiddenBoundary} THEN NULL ELSE CASE
+    WHEN ${scope.hiddenLastMessage} THEN visible_fallback.created_at
+    ELSE ${conversations.lastMessageAt} END END`.mapWith(conversations.lastMessageAt);
 }
 
 @Injectable()
@@ -967,6 +958,8 @@ export class ConversationPgRepository implements ConversationRepository {
     userBId: string,
   ): Promise<ConversationWithPartner | null> {
     const directKey = this.getDirectKey(userAId, userBId);
+    const scope = visibilityScope(userAId);
+    const fallback = sql`${visibleFallback(scope)} AS visible_fallback`;
 
     const [row] = await this.db
       .select({
@@ -977,15 +970,15 @@ export class ConversationPgRepository implements ConversationRepository {
         avatarUrl: conversations.avatarUrl,
         myRole: conversationParticipants.role,
         memberCount: sql<number>`(SELECT count(*)::int FROM conversation_participants cp WHERE cp.conversation_id = ${conversations.id} AND cp.left_at IS NULL)`,
-        lastMessagePreview: visiblePreview(userAId),
-        lastMessageSenderId: visibleSenderId(userAId),
+        lastMessagePreview: visiblePreview(scope),
+        lastMessageSenderId: visibleSenderId(scope),
         lastMessageSender: {
           id: lastSender.id,
           username: lastSender.username,
           fullName: lastSender.fullName,
           avatarUrl: lastSender.avatarUrl,
         },
-        lastMessageAt: visibleMessageAt(userAId),
+        lastMessageAt: visibleMessageAt(scope),
         createdAt: conversations.createdAt,
         partner: {
           id: users.id,
@@ -1004,8 +997,9 @@ export class ConversationPgRepository implements ConversationRepository {
         ),
       )
       .innerJoin(users, eq(users.id, userBId))
+      .leftJoinLateral(fallback, sql`true`)
       .leftJoin(messages, eq(conversations.lastMessageId, messages.id))
-      .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(userAId)))
+      .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(scope)))
       .where(and(eq(conversations.directKey, directKey), isNull(conversations.deletedAt)))
       .limit(1);
 
@@ -1179,19 +1173,38 @@ export class ConversationPgRepository implements ConversationRepository {
 
     // Enrich only the selected page. In particular, fallback visibility queries
     // must not run for every conversation in the inbox before LIMIT is applied.
-    const [details, memberCounts, otherParticipants] = await Promise.all([
+    const scope = visibilityScope(userId);
+    const fallback = sql`${visibleFallback(scope)} AS visible_fallback`;
+    const memberCounts = sql`(
+      SELECT cp.conversation_id, count(*)::int AS member_count
+      FROM conversation_participants cp
+      WHERE cp.conversation_id IN (${sql.join(
+        pageIds.map((id) => sql`${id}::uuid`),
+        sql`, `,
+      )})
+        AND cp.left_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM conversation_participants viewer
+          WHERE viewer.conversation_id = cp.conversation_id
+            AND viewer.user_id = ${userId}::uuid
+            AND viewer.left_at IS NULL
+        )
+      GROUP BY cp.conversation_id
+    ) AS active_member_counts`;
+    const [details, otherParticipants] = await Promise.all([
       this.db
         .select({
           id: conversations.id,
-          lastMessagePreview: visiblePreview(userId),
-          lastMessageSenderId: visibleSenderId(userId),
+          lastMessagePreview: visiblePreview(scope),
+          lastMessageSenderId: visibleSenderId(scope),
           lastMessageSender: {
             id: lastSender.id,
             username: lastSender.username,
             fullName: lastSender.fullName,
             avatarUrl: lastSender.avatarUrl,
           },
-          lastMessageAt: visibleMessageAt(userId),
+          lastMessageAt: visibleMessageAt(scope),
+          memberCount: sql<number>`active_member_counts.member_count`,
         })
         .from(conversations)
         .innerJoin(
@@ -1202,28 +1215,11 @@ export class ConversationPgRepository implements ConversationRepository {
             isNull(conversationParticipants.leftAt),
           ),
         )
+        .leftJoinLateral(fallback, sql`true`)
+        .leftJoin(memberCounts, sql`active_member_counts.conversation_id = ${conversations.id}`)
         .leftJoin(messages, eq(conversations.lastMessageId, messages.id))
-        .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(userId)))
+        .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(scope)))
         .where(and(inArray(conversations.id, pageIds), isNull(conversations.deletedAt))),
-      this.db
-        .select({
-          conversationId: conversationParticipants.conversationId,
-          memberCount: sql<number>`count(*)::int`,
-        })
-        .from(conversationParticipants)
-        .where(
-          and(
-            inArray(conversationParticipants.conversationId, pageIds),
-            isNull(conversationParticipants.leftAt),
-            sql`EXISTS (
-              SELECT 1 FROM conversation_participants viewer
-              WHERE viewer.conversation_id = conversation_participants.conversation_id
-                AND viewer.user_id = ${userId}::uuid
-                AND viewer.left_at IS NULL
-            )`,
-          ),
-        )
-        .groupBy(conversationParticipants.conversationId),
       directIds.length === 0
         ? Promise.resolve([])
         : this.db
@@ -1256,9 +1252,6 @@ export class ConversationPgRepository implements ConversationRepository {
     ]);
 
     const detailMap = new Map(details.map((detail) => [detail.id, detail]));
-    const memberCountMap = new Map(
-      memberCounts.map((row) => [row.conversationId, row.memberCount]),
-    );
     const partnerMap = new Map(otherParticipants.map((p) => [p.conversationId, p.user]));
     const items = page.items.flatMap((conv) => {
       const detailsForConversation = detailMap.get(conv.id);
@@ -1267,7 +1260,6 @@ export class ConversationPgRepository implements ConversationRepository {
         {
           ...conv,
           ...detailsForConversation,
-          memberCount: memberCountMap.get(conv.id) ?? 0,
           ...(conv.kind === "DIRECT" ? { partner: partnerMap.get(conv.id) } : {}),
         },
       ];
@@ -1283,14 +1275,16 @@ export class ConversationPgRepository implements ConversationRepository {
   }
 
   async findById(conversationId: string, userId: string): Promise<ConversationWithPartner | null> {
+    const scope = visibilityScope(userId);
+    const fallback = sql`${visibleFallback(scope)} AS visible_fallback`;
     const [row] = await this.db
       .select({
         id: conversations.id,
         kind: conversations.kind,
         directKey: conversations.directKey,
-        lastMessagePreview: visiblePreview(userId),
-        lastMessageSenderId: visibleSenderId(userId),
-        lastMessageAt: visibleMessageAt(userId),
+        lastMessagePreview: visiblePreview(scope),
+        lastMessageSenderId: visibleSenderId(scope),
+        lastMessageAt: visibleMessageAt(scope),
         createdAt: conversations.createdAt,
         lastReadMessageId: conversationParticipants.lastReadMessageId,
         unreadRevision: sql<string>`${conversations.unreadRevision}::text`,
@@ -1330,8 +1324,9 @@ export class ConversationPgRepository implements ConversationRepository {
         ),
       )
       .leftJoin(users, eq(partnerParticipants.userId, users.id))
+      .leftJoinLateral(fallback, sql`true`)
       .leftJoin(messages, eq(conversations.lastMessageId, messages.id))
-      .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(userId)))
+      .leftJoin(lastSender, eq(lastSender.id, visibleSenderId(scope)))
       .where(and(eq(conversations.id, conversationId), isNull(conversations.deletedAt)))
       .limit(1);
 

@@ -1,6 +1,5 @@
 import { Test, type TestingModule } from "@nestjs/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ExamplePgRepository } from "../../../src/domain/example/pg.js";
 import { UserPgRepository } from "../../../src/domain/user/pg.js";
 import { DatabaseModule } from "../../../src/configs/database.js";
 
@@ -10,7 +9,7 @@ describe("NestJS Dependency Injection & Drizzle Module Verification", () => {
   beforeAll(async () => {
     moduleRef = await Test.createTestingModule({
       imports: [DatabaseModule],
-      providers: [UserPgRepository, ExamplePgRepository],
+      providers: [UserPgRepository],
     }).compile();
   });
 
@@ -31,12 +30,5 @@ describe("NestJS Dependency Injection & Drizzle Module Verification", () => {
     expect(typeof userRepo.findByIdentifier).toBe("function");
     expect(typeof userRepo.create).toBe("function");
     expect(typeof userRepo.updatePasswordHash).toBe("function");
-  });
-
-  it("should successfully resolve ExamplePgRepository with injected DrizzleDb", () => {
-    const exampleRepo = moduleRef.get(ExamplePgRepository);
-    expect(exampleRepo).toBeDefined();
-    expect(typeof exampleRepo.findAll).toBe("function");
-    expect(typeof exampleRepo.findById).toBe("function");
   });
 });
