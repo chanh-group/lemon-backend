@@ -477,15 +477,15 @@ export class MessagePgRepository implements MessageRepository {
         message_story_preview: Message["storyPreview"] | null;
         message_client_msg_id: string | null;
         message_is_forwarded: boolean | null;
-        message_edited_at: Date | null;
-        message_deleted_at: Date | null;
-        message_created_at: Date | null;
+        message_edited_at: string | null;
+        message_deleted_at: string | null;
+        message_created_at: string | null;
         tombstone_id: string | null;
         tombstone_conversation_id: string | null;
         tombstone_sender_id: string | null;
         tombstone_kind: Message["kind"] | null;
-        tombstone_created_at: Date | null;
-        tombstone_deleted_at: Date | null;
+        tombstone_created_at: string | null;
+        tombstone_deleted_at: string | null;
       }>(sql`
       WITH feed AS (
         SELECT feed.id, feed.created_at, feed.source FROM (
@@ -562,9 +562,11 @@ export class MessagePgRepository implements MessageRepository {
               storyPreview: row.message_story_preview,
               clientMsgId: row.message_client_msg_id,
               isForwarded: row.message_is_forwarded!,
-              editedAt: row.message_edited_at,
-              deletedAt: row.message_deleted_at,
-              createdAt: row.message_created_at!,
+              editedAt: row.message_edited_at ? new Date(row.message_edited_at) : null,
+              deletedAt: row.message_deleted_at ? new Date(row.message_deleted_at) : null,
+              // Raw execute returns pg text timestamps; normalize to Date so the
+              // timeline serializes ISO like every other endpoint.
+              createdAt: new Date(row.message_created_at!),
             } satisfies Message,
           ];
         }
@@ -575,10 +577,12 @@ export class MessagePgRepository implements MessageRepository {
               conversationId: row.tombstone_conversation_id!,
               senderId: row.tombstone_sender_id!,
               kind: row.tombstone_kind!,
+              // shortcut: revokedMessage drops clientMsgId and contentCategory; substitute
+              // placeholders until it surfaces either field, then hydrate them for real.
               clientMsgId: null,
               contentCategory: "UNKNOWN",
-              createdAt: row.tombstone_created_at!,
-              deletedAt: row.tombstone_deleted_at!,
+              createdAt: new Date(row.tombstone_created_at!),
+              deletedAt: new Date(row.tombstone_deleted_at!),
             }),
           ];
         }

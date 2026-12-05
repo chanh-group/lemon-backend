@@ -186,7 +186,7 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
       expect(firstPage.items[1]).toMatchObject({
         id: tombstoneId,
         body: null,
-        deletedAt: "2026-01-01 00:00:00.001+00",
+        deletedAt: new Date("2026-01-01T00:00:00.001Z"),
         attachments: [],
         reactions: [],
       });
