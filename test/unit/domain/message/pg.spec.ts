@@ -57,7 +57,7 @@ function makeSelectChain() {
     innerJoin: innerJoinMock,
     leftJoin: leftJoinMock,
   }));
-  const selectMock = vi.fn(() => ({ from: fromMock }));
+  const selectMock = vi.fn((_fields?: unknown) => ({ from: fromMock }));
 
   return {
     selectMock,
@@ -644,16 +644,95 @@ describe("MessagePgRepository.findTimeline", () => {
     expect(page.sql.indexOf("ROW(t.created_at, t.id) <")).toBeGreaterThan(
       page.sql.indexOf("UNION ALL"),
     );
-    expect(page.sql.indexOf("ORDER BY m.created_at ASC, m.id ASC")).toBeLessThan(
-      page.sql.indexOf("UNION ALL"),
-    );
-    expect(page.sql.indexOf("ORDER BY t.created_at ASC, t.id ASC")).toBeGreaterThan(
-      page.sql.indexOf("UNION ALL"),
-    );
-    expect(page.sql).toContain("ORDER BY feed.created_at ASC, feed.id ASC");
+    expect(
+      page.sql.indexOf("ORDER BY m.created_at ASC NULLS FIRST, m.id ASC NULLS FIRST"),
+    ).toBeLessThan(page.sql.indexOf("UNION ALL"));
+    expect(
+      page.sql.indexOf("ORDER BY t.created_at ASC NULLS FIRST, t.id ASC NULLS FIRST"),
+    ).toBeGreaterThan(page.sql.indexOf("UNION ALL"));
+    expect(
+      page.sql.match(
+        /ORDER BY (?:m|t|feed)\.created_at ASC NULLS FIRST, (?:m|t|feed)\.id ASC NULLS FIRST/g,
+      ),
+    ).toHaveLength(4);
     expect(page.sql.match(/LIMIT \$\d+/g)).toHaveLength(3);
     expect(page.params.filter((param) => param === 11)).toHaveLength(3);
     expect(page.sql).not.toContain("ROW(feed.created_at, feed.id)");
+  });
+
+  it("uses NULLS LAST for descending timeline orderings", async () => {
+    const { db, txSelect, txExecuteMock } = makeDb();
+    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
+    const repo = new MessagePgRepository(db);
+
+    await repo.findTimeline(conversationId, senderId);
+
+    const page = render(txExecuteMock.mock.calls[0][0]);
+    expect(
+      page.sql.match(
+        /ORDER BY (?:m|t|feed)\.created_at DESC NULLS LAST, (?:m|t|feed)\.id DESC NULLS LAST/g,
+      ),
+    ).toHaveLength(4);
+  });
+
+  it("hydrates live messages and their attachments, reactions, and calls without extra star reads", async () => {
+    const { db, txSelect, txExecuteMock, transactionMock } = makeDb();
+    const callId = "0193a2b1-0000-7000-8000-000000000050";
+    const call = { id: callId, media: "VOICE" };
+    txSelect.limitMock
+      .mockResolvedValueOnce([{ id: conversationId }])
+      .mockResolvedValueOnce([attachmentRow])
+      .mockResolvedValueOnce([reactionRow])
+      .mockResolvedValueOnce([call]);
+    txExecuteMock.mockResolvedValueOnce({
+      rows: [
+        {
+          id: messageId,
+          source: "message",
+          message_id: messageId,
+          message_conversation_id: conversationId,
+          message_sender_id: senderId,
+          message_kind: "CALL",
+          message_body: null,
+          message_reply_to_id: null,
+          message_story_id: null,
+          message_call_id: callId,
+          message_story_preview: null,
+          message_client_msg_id: clientMsgId,
+          message_is_forwarded: false,
+          message_edited_at: null,
+          message_deleted_at: null,
+          message_created_at: existingRow.createdAt,
+          tombstone_id: null,
+          tombstone_conversation_id: null,
+          tombstone_sender_id: null,
+          tombstone_kind: null,
+          tombstone_created_at: null,
+          tombstone_deleted_at: null,
+        },
+      ],
+    });
+    const repo = new MessagePgRepository(db);
+
+    const result = await repo.findTimeline(conversationId, senderId);
+
+    expect(result.items).toMatchObject([
+      {
+        ...existingRow,
+        kind: "CALL",
+        body: null,
+        callId,
+        attachments: [{ id: attachmentRow.id, objectKey: attachmentRow.objectKey }],
+        reactions: [{ messageId, userId: senderId, emoji: "❤️" }],
+        call,
+      },
+    ]);
+    expect(txExecuteMock).toHaveBeenCalledTimes(1);
+    expect(transactionMock).toHaveBeenCalledTimes(1);
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(4); // membership + 3 batched detail reads
+    const callProjection = txSelect.selectMock.mock.calls[3][0] as Record<string, unknown>;
+    expect(callProjection).toHaveProperty("durationSecs");
+    expect(callProjection).not.toHaveProperty("*");
   });
 
   it("clamps requested page size and over-fetches to detect more rows", async () => {
@@ -670,23 +749,44 @@ describe("MessagePgRepository.findTimeline", () => {
     const { db, txSelect, txExecuteMock } = makeDb();
     const deletedAt = new Date("2026-10-19T01:00:00Z");
     txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
-    txExecuteMock.mockResolvedValueOnce({ rows: [{ id: messageId, source: "tombstone" }] });
-    txSelect.limitMock.mockResolvedValueOnce([
-      {
-        id: messageId,
-        conversationId,
-        senderId,
-        kind: "IMAGE",
-        contentCategory: "ATTACHMENT",
-        createdAt: existingRow.createdAt,
-        deletedAt,
-      },
-    ]);
+    txExecuteMock.mockResolvedValueOnce({
+      rows: [
+        {
+          id: messageId,
+          source: "tombstone",
+          message_id: null,
+          message_conversation_id: null,
+          message_sender_id: null,
+          message_kind: null,
+          message_body: null,
+          message_reply_to_id: null,
+          message_story_id: null,
+          message_call_id: null,
+          message_story_preview: null,
+          message_client_msg_id: null,
+          message_is_forwarded: null,
+          message_edited_at: null,
+          message_deleted_at: null,
+          message_created_at: null,
+          tombstone_id: messageId,
+          tombstone_conversation_id: conversationId,
+          tombstone_sender_id: senderId,
+          tombstone_kind: "IMAGE",
+          tombstone_created_at: existingRow.createdAt,
+          tombstone_deleted_at: deletedAt,
+        },
+      ],
+    });
     const repo = new MessagePgRepository(db);
     const result = await repo.findTimeline(conversationId, senderId);
     expect(result.items).toMatchObject([{ id: messageId, body: null, deletedAt }]);
     expect(result.items[0]).not.toHaveProperty("objectKey");
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(2); // membership and tombstone only
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(1); // membership only; tombstone came with the page
+    expect(txExecuteMock).toHaveBeenCalledTimes(1);
+    const page = render(txExecuteMock.mock.calls[0][0]);
+    expect(page.sql).toContain("m.body AS message_body");
+    expect(page.sql).toContain("t.deleted_at AS tombstone_deleted_at");
+    expect(page.sql).not.toMatch(/SELECT\s+\*/i);
   });
 });
 

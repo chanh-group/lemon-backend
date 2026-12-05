@@ -97,8 +97,8 @@ export const messages = pgTable(
       .where(sql`${table.callId} IS NOT NULL`),
     index("messages_timeline_idx").on(
       table.conversationId,
-      table.createdAt.desc(),
-      table.id.desc(),
+      table.createdAt.desc().nullsLast(),
+      table.id.desc().nullsLast(),
     ),
     index("messages_sender_idx").on(table.senderId, table.id.desc()),
     index("messages_reply_idx").on(table.replyToId),
@@ -130,8 +130,8 @@ export const messageTombstones = pgTable(
       .where(sql`${table.clientMsgId} IS NOT NULL`),
     index("message_tombstones_timeline_idx").on(
       table.conversationId,
-      table.createdAt.desc(),
-      table.id.desc(),
+      table.createdAt.desc().nullsLast(),
+      table.id.desc().nullsLast(),
     ),
   ],
 );

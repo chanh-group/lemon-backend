@@ -8,10 +8,12 @@ import { ConversationPgRepository } from "../../src/domain/conversation/pg.js";
 import { conversationParticipants, conversations } from "../../src/domain/conversation/schema.js";
 import { MessagePgRepository } from "../../src/domain/message/pg.js";
 import { MessageCleanupService } from "../../src/domain/message/cleanup.js";
+import { calls } from "../../src/domain/call/schema.js";
 import { MESSAGE_REVOKED_PREVIEW_TOKEN } from "../../src/domain/message/constants.js";
 import {
   messageAttachments,
   messageCleanupJobs,
+  messageReactions,
   messageTombstones,
   messages,
 } from "../../src/domain/message/schema.js";
@@ -88,6 +90,118 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
     delete process.env["MESSAGE_HARD_REVOKE_ENABLED"];
     delete process.env["MESSAGE_COPY_ON_FORWARD_ENABLED"];
     delete process.env["MESSAGE_SHARED_KEYS_VERIFIED"];
+  });
+
+  it("hydrates a mixed live and tombstone timeline across same-timestamp pagination", async () => {
+    const groupId = uuidv7();
+    const [boundaryId, liveId, tombstoneId, callMessageId] = [
+      uuidv7(),
+      uuidv7(),
+      uuidv7(),
+      uuidv7(),
+    ].sort();
+    const callId = uuidv7();
+    await db
+      .insert(conversations)
+      .values({ id: groupId, kind: "GROUP", title: "Timeline hydration", creatorId: senderId });
+    try {
+      await db.insert(conversationParticipants).values([
+        { conversationId: groupId, userId: senderId, role: "ADMIN", historyBoundaryWasEmpty: true },
+        {
+          conversationId: groupId,
+          userId: memberId,
+          historyBoundaryMessageId: boundaryId,
+          historyBoundaryCreatedAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+          historyBoundaryWasEmpty: false,
+        },
+      ]);
+      await db.insert(calls).values({
+        id: callId,
+        conversationId: groupId,
+        callerId: senderId,
+        calleeId: memberId,
+        media: "VIDEO",
+        status: "COMPLETED",
+        startedAt: new Date("2026-01-01T00:00:00.001Z"),
+        endedAt: new Date("2026-01-01T00:00:00.002Z"),
+        endReason: "completed",
+      });
+      await db.insert(messages).values([
+        {
+          id: boundaryId,
+          conversationId: groupId,
+          senderId,
+          body: "boundary",
+          createdAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+        },
+        {
+          id: liveId,
+          conversationId: groupId,
+          senderId,
+          body: "attachment",
+          createdAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+        },
+        {
+          id: callMessageId,
+          conversationId: groupId,
+          senderId,
+          kind: "CALL",
+          callId,
+          createdAt: sql`'2026-01-01 00:00:00.000900+00'::timestamptz`,
+        },
+      ]);
+      await db.insert(messageTombstones).values({
+        id: tombstoneId,
+        conversationId: groupId,
+        senderId,
+        kind: "TEXT",
+        contentCategory: "MESSAGE",
+        createdAt: sql`'2026-01-01 00:00:00.000500+00'::timestamptz`,
+        deletedAt: sql`'2026-01-01 00:00:00.001000+00'::timestamptz`,
+      });
+      await db.insert(messageAttachments).values({
+        messageId: liveId!,
+        kind: "IMAGE",
+        bucket: "test-bucket",
+        objectKey: "timeline/image.png",
+        fileName: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 123,
+        width: 10,
+        height: 20,
+      });
+      await db.insert(messageReactions).values({
+        messageId: liveId!,
+        userId: memberId,
+        emoji: "👍",
+      });
+
+      const firstPage = await messageRepo.findTimeline(groupId, memberId, undefined, 2);
+      expect(firstPage.items.map((message) => message.id)).toEqual([callMessageId, tombstoneId]);
+      expect(firstPage).toMatchObject({ hasMore: true, nextCursor: tombstoneId, authorized: true });
+      expect(firstPage.items[0]).toMatchObject({
+        id: callMessageId,
+        call: { id: callId, media: "VIDEO", status: "COMPLETED", callerId: senderId },
+      });
+      expect(firstPage.items[1]).toMatchObject({
+        id: tombstoneId,
+        body: null,
+        deletedAt: new Date("2026-01-01T00:00:00.001Z"),
+        attachments: [],
+        reactions: [],
+      });
+
+      const secondPage = await messageRepo.findTimeline(groupId, memberId, firstPage.nextCursor, 2);
+      expect(secondPage.items.map((message) => message.id)).toEqual([liveId]);
+      expect(secondPage).toMatchObject({ hasMore: false, authorized: true });
+      expect(secondPage.items[0]).toMatchObject({
+        id: liveId,
+        attachments: [{ objectKey: "timeline/image.png", fileName: "image.png" }],
+        reactions: [{ userId: memberId, emoji: "👍" }],
+      });
+    } finally {
+      await db.delete(conversations).where(eq(conversations.id, groupId));
+    }
   });
 
   it("enforces microsecond boundaries and cursors for live messages and tombstones", async () => {
