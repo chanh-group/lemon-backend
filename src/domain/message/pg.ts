@@ -450,16 +450,22 @@ export class MessagePgRepository implements MessageRepository {
       (SELECT created_at FROM messages WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid),
       (SELECT created_at FROM message_tombstones WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid)
     )`;
-      const beforeClause = cursor
-        ? sql`AND ROW(feed.created_at, feed.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
+      const beforeMessageClause = cursor
+        ? sql`AND ROW(m.created_at, m.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
         : sql``;
-      const afterClause = after
-        ? sql`AND ROW(feed.created_at, feed.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
+      const beforeTombstoneClause = cursor
+        ? sql`AND ROW(t.created_at, t.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
+        : sql``;
+      const afterMessageClause = after
+        ? sql`AND ROW(m.created_at, m.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
+        : sql``;
+      const afterTombstoneClause = after
+        ? sql`AND ROW(t.created_at, t.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
         : sql``;
       const order = after ? sql`ASC` : sql`DESC`;
       const page = await tx.execute<{ id: string; source: "message" | "tombstone" }>(sql`
       SELECT feed.id, feed.source FROM (
-        SELECT m.id, m.created_at, 'message'::text AS source
+        (SELECT m.id, m.created_at, 'message'::text AS source
         FROM messages m JOIN conversation_participants cp
           ON cp.conversation_id = m.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
         WHERE m.conversation_id = ${conversationId}::uuid
@@ -468,8 +474,11 @@ export class MessagePgRepository implements MessageRepository {
                AND ROW(m.created_at, m.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND m.created_at > cp.joined_at))
+          ${beforeMessageClause} ${afterMessageClause}
+        ORDER BY m.created_at ${order}, m.id ${order}
+        LIMIT ${queryLimit + 1})
         UNION ALL
-        SELECT t.id, t.created_at, 'tombstone'::text AS source
+        (SELECT t.id, t.created_at, 'tombstone'::text AS source
         FROM message_tombstones t JOIN conversation_participants cp
           ON cp.conversation_id = t.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
         WHERE t.conversation_id = ${conversationId}::uuid
@@ -478,7 +487,10 @@ export class MessagePgRepository implements MessageRepository {
                AND ROW(t.created_at, t.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
             OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND t.created_at > cp.joined_at))
-      ) feed WHERE true ${beforeClause} ${afterClause}
+          ${beforeTombstoneClause} ${afterTombstoneClause}
+        ORDER BY t.created_at ${order}, t.id ${order}
+        LIMIT ${queryLimit + 1})
+      ) feed
       ORDER BY feed.created_at ${order}, feed.id ${order}
       LIMIT ${queryLimit + 1}
     `);

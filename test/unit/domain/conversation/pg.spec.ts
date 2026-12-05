@@ -786,39 +786,44 @@ describe("ConversationPgRepository.countUnread", () => {
 });
 
 describe("ConversationPgRepository.countUnreadByConversationIds", () => {
-  it("groups counts per conversation behind the same sargable created-at pre-filter", async () => {
-    const groupByMock = vi
-      .fn<(condition: unknown) => Promise<unknown[]>>()
-      .mockResolvedValue([{ conversationId: convRow.id, count: 2 }]);
-    const whereMock = vi.fn<(condition: SQL) => unknown>(() => ({ groupBy: groupByMock }));
-    const innerJoinMock = vi.fn<(table: unknown, condition: SQL) => unknown>(() => ({
-      where: whereMock,
-    }));
-    const fromMock = vi.fn(() => ({ innerJoin: innerJoinMock }));
-    const selectMock = vi.fn<(columns: unknown) => unknown>(() => ({ from: fromMock }));
-    const db = { select: selectMock } as unknown as DrizzleDb;
+  it("counts unread messages through a per-conversation timeline-index range scan", async () => {
+    const executeMock = vi
+      .fn()
+      .mockResolvedValue({ rows: [{ conversationId: convRow.id, count: 2 }] });
+    const db = { execute: executeMock } as unknown as DrizzleDb;
     const repo = new ConversationPgRepository(db);
 
     const result = await repo.countUnreadByConversationIds([convRow.id], userAId);
 
     expect(result).toEqual(new Map([[convRow.id, 2]]));
-    expect(fromMock).toHaveBeenCalledWith(messages);
-    const where = render(whereMock.mock.calls[0][0]);
-    expect(where.sql).toContain('"messages"."conversation_id" in');
-    expect(where.sql).toContain('"messages"."created_at" >=');
-    expect(where.sql).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
-    expect(where.sql).toContain("NOT EXISTS (SELECT 1 FROM message_hidden_for_users h");
-    expect(where.sql).toContain('"messages"."kind" <>');
-    expect(where.params).toEqual([convRow.id, "CALL", userAId, userAId]);
+    const query = render(executeMock.mock.calls[0][0]);
+    expect(query.sql).toContain("CROSS JOIN LATERAL");
+    expect(query.sql).toContain("UNION ALL");
+    expect(query.sql).toContain(
+      '"messages"."conversation_id" = "conversation_participants"."conversation_id"',
+    );
+    const nonNullReadBranch = query.sql.slice(query.sql.indexOf("UNION ALL"));
+    expect(nonNullReadBranch).toContain(
+      '"conversation_participants"."last_read_message_id" IS NOT NULL',
+    );
+    expect(nonNullReadBranch).toContain(
+      '"messages"."created_at" >= "conversation_participants"."last_read_message_created_at"',
+    );
+    expect(nonNullReadBranch).toContain('ROW("messages"."created_at", "messages"."id") > ROW(');
+    expect(query.sql).toContain("NOT EXISTS (SELECT 1 FROM message_hidden_for_users h");
+    expect(query.sql).toContain('"messages"."kind" <>');
+    expect(query.sql).toContain("WHERE unread.count > 0");
+    expect(query.params).toContain(convRow.id);
+    expect(query.params).toContain(userAId);
   });
 
   it("returns an empty map without querying when given no conversation ids", async () => {
-    const selectMock = vi.fn();
-    const db = { select: selectMock } as unknown as DrizzleDb;
+    const executeMock = vi.fn();
+    const db = { execute: executeMock } as unknown as DrizzleDb;
     const repo = new ConversationPgRepository(db);
 
     await expect(repo.countUnreadByConversationIds([], userAId)).resolves.toEqual(new Map());
-    expect(selectMock).not.toHaveBeenCalled();
+    expect(executeMock).not.toHaveBeenCalled();
   });
 });
 
@@ -1985,6 +1990,14 @@ describe("ConversationPgRepository.findUserConversations", () => {
     title: groupTitle,
     myRole: "ADMIN" as const,
   };
+  const inboxDetails = {
+    id: inboxDirectRow.id,
+    lastMessagePreview: null,
+    lastMessageSenderId: null,
+    lastMessageSender: null,
+    lastMessageAt: null,
+  };
+  const inboxMemberCount = { conversationId: inboxDirectRow.id, memberCount: 2 };
 
   function makeInboxDb() {
     const chain = makeTxSelect();
@@ -1996,6 +2009,11 @@ describe("ConversationPgRepository.findUserConversations", () => {
     const { db, chain } = makeInboxDb();
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, inboxGroupRow])
+      .mockResolvedValueOnce([inboxDetails, { ...inboxDetails, id: inboxGroupRow.id }])
+      .mockResolvedValueOnce([
+        inboxMemberCount,
+        { ...inboxMemberCount, conversationId: inboxGroupRow.id },
+      ])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
@@ -2003,8 +2021,8 @@ describe("ConversationPgRepository.findUserConversations", () => {
 
     expect(result).toEqual({
       items: [
-        { ...inboxDirectRow, partner: partnerRow },
-        { ...inboxGroupRow, partner: undefined },
+        { ...inboxDirectRow, ...inboxDetails, memberCount: 2, partner: partnerRow },
+        { ...inboxGroupRow, ...inboxDetails, id: inboxGroupRow.id, memberCount: 2 },
       ],
       hasMore: false,
     });
@@ -2022,11 +2040,42 @@ describe("ConversationPgRepository.findUserConversations", () => {
       'COALESCE("conversations"."last_message_at", "conversations"."created_at") desc',
     );
     expect(order[1]).toContain('"conversations"."id"');
-    const partnerWhere = render(chain.whereMock.mock.calls[1][0]);
+    const partnerWhere = render(chain.whereMock.mock.calls[3][0]);
     expect(partnerWhere.sql).toContain('"conversation_participants"."conversation_id" in');
-    expect(partnerWhere.sql).toContain('"conversation_participants"."user_id" <>');
+    expect(partnerWhere.sql).toContain('"conversation_participants"."user_id" =');
     expect(partnerWhere.sql).toContain('"conversation_participants"."left_at" is null');
     expect(partnerWhere.params).toEqual([inboxDirectRow.id, userAId]);
+    const partnerJoin = render(chain.innerJoinMock.mock.calls[2][1] as SQL);
+    expect(partnerJoin.sql).toContain('"partner_participants"."user_id" <>');
+    expect(partnerJoin.sql).toContain('"partner_participants"."left_at" is null');
+    const detailJoin = render(chain.innerJoinMock.mock.calls[1][1] as SQL);
+    expect(detailJoin.sql).toContain('"conversation_participants"."user_id" =');
+    expect(detailJoin.sql).toContain('"conversation_participants"."left_at" is null');
+    expect(chain.groupByMock).toHaveBeenCalledWith(conversationParticipants.conversationId);
+    const memberWhere = render(chain.whereMock.mock.calls[2][0]);
+    expect(memberWhere.sql).toContain('"conversation_participants"."conversation_id" in');
+    expect(memberWhere.sql).toContain('"conversation_participants"."left_at" is null');
+    expect(memberWhere.sql).toContain("EXISTS");
+    expect(memberWhere.params).toEqual([inboxDirectRow.id, inboxGroupRow.id, userAId]);
+  });
+
+  it("drops a page row when active membership disappeared before enrichment", async () => {
+    const { db, chain } = makeInboxDb();
+    chain.limitMock
+      .mockResolvedValueOnce([inboxDirectRow, inboxGroupRow])
+      .mockResolvedValueOnce([{ ...inboxDetails, id: inboxGroupRow.id }])
+      .mockResolvedValueOnce([
+        inboxMemberCount,
+        { ...inboxMemberCount, conversationId: inboxGroupRow.id },
+      ])
+      .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
+    const repo = new ConversationPgRepository(db);
+
+    const result = await repo.findUserConversations(userAId, 10);
+
+    expect(result.items).toEqual([
+      { ...inboxGroupRow, ...inboxDetails, id: inboxGroupRow.id, memberCount: 2 },
+    ]);
   });
 
   it("trims the page to the limit and exposes the next cursor", async () => {
@@ -2034,13 +2083,15 @@ describe("ConversationPgRepository.findUserConversations", () => {
     const secondRow = { ...inboxDirectRow, id: convRow.id };
     chain.limitMock
       .mockResolvedValueOnce([inboxDirectRow, secondRow])
+      .mockResolvedValueOnce([inboxDetails])
+      .mockResolvedValueOnce([inboxMemberCount])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
     const result = await repo.findUserConversations(userAId, 1);
 
     expect(result).toEqual({
-      items: [{ ...inboxDirectRow, partner: partnerRow }],
+      items: [{ ...inboxDirectRow, ...inboxDetails, memberCount: 2, partner: partnerRow }],
       nextCursor: inboxDirectRow.id,
       hasMore: true,
     });
@@ -2060,13 +2111,19 @@ describe("ConversationPgRepository.findUserConversations", () => {
 
   it("skips the partner lookup when the page has no direct conversations", async () => {
     const { db, chain } = makeInboxDb();
-    chain.limitMock.mockResolvedValueOnce([inboxGroupRow]);
+    chain.limitMock
+      .mockResolvedValueOnce([inboxGroupRow])
+      .mockResolvedValueOnce([{ ...inboxDetails, id: inboxGroupRow.id }])
+      .mockResolvedValueOnce([{ ...inboxMemberCount, conversationId: inboxGroupRow.id }]);
     const repo = new ConversationPgRepository(db);
 
     const result = await repo.findUserConversations(userAId, 10);
 
-    expect(result).toEqual({ items: [inboxGroupRow], hasMore: false });
-    expect(chain.selectMock).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      items: [{ ...inboxGroupRow, ...inboxDetails, id: inboxGroupRow.id, memberCount: 2 }],
+      hasMore: false,
+    });
+    expect(chain.selectMock).toHaveBeenCalledTimes(3);
   });
 
   it("starts after the cursor conversation when a cursor is provided", async () => {
@@ -2075,12 +2132,16 @@ describe("ConversationPgRepository.findUserConversations", () => {
     chain.limitMock
       .mockResolvedValueOnce([{ activity: cursorAt }])
       .mockResolvedValueOnce([inboxDirectRow])
+      .mockResolvedValueOnce([inboxDetails])
+      .mockResolvedValueOnce([inboxMemberCount])
       .mockResolvedValueOnce([{ conversationId: inboxDirectRow.id, user: partnerRow }]);
     const repo = new ConversationPgRepository(db);
 
     const result = await repo.findUserConversations(userAId, 10, convRow.id);
 
-    expect(result.items).toEqual([{ ...inboxDirectRow, partner: partnerRow }]);
+    expect(result.items).toEqual([
+      { ...inboxDirectRow, ...inboxDetails, memberCount: 2, partner: partnerRow },
+    ]);
     const where = render(chain.whereMock.mock.calls[1][0]);
     expect(where.sql).toContain("COALESCE(");
     expect(where.sql).toContain('"conversations"."id" <');
