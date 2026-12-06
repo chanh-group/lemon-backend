@@ -58,6 +58,9 @@ import { groupReactions } from "./dto/mapper.js";
 
 const MAX_TIMELINE_TRANSACTION_ATTEMPTS = 3;
 
+// Only 40001 is retryable here: this read takes its single lock (the membership
+// FOR SHARE) first and never waits on another lock, so 40P01 deadlock cannot
+// occur. Widen the predicate if a second locking statement is ever added.
 function isSerializationFailure(error: unknown): boolean {
   const cause =
     typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
