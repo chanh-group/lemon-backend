@@ -782,13 +782,13 @@ describe("MessagePgRepository.findTimeline", () => {
     const details = render(txExecuteMock.mock.calls[1][0]);
     expect(details.sql).toContain("UNION ALL");
     const detailsSql = details.sql.toLowerCase();
-    expect(detailsSql).toContain(
-      'from message_attachments\n        where "message_attachments"."message_id" in',
+    expect(detailsSql).toMatch(
+      /from message_attachments\s+where "message_attachments"\."message_id" in/,
     );
-    expect(detailsSql).toContain(
-      'from message_reactions\n        where "message_reactions"."message_id" in',
+    expect(detailsSql).toMatch(
+      /from message_reactions\s+where "message_reactions"\."message_id" in/,
     );
-    expect(detailsSql).toContain('from calls\n        where "calls"."id" in');
+    expect(detailsSql).toMatch(/from calls\s+where "calls"\."id" in/);
     expect(details.sql).not.toMatch(/SELECT\s+\*/i);
     expect(details.params).toContain(messageId);
     expect(details.params).toContain(callId);

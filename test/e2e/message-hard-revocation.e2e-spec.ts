@@ -330,6 +330,7 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
           durationSecs: 3,
         },
       });
+      expect(firstPage.items[0]!.call!.startedAt).toBeInstanceOf(Date);
       expect(
         firstPage.items[0]!.attachments!.map((attachment) => attachment.objectKey).sort(),
       ).toEqual(["call/a.mp4", "call/b.mp4"]);
