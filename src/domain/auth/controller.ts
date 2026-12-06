@@ -61,7 +61,7 @@ import type {
 import { AuthService } from "./service.js";
 import { PasswordResetRateLimitGuard } from "./guards/password-reset.js";
 
-/** Refresh chỉ lấy từ cookie httpOnly — không nhận header (tránh XSS đọc/gửi token). */
+/** Read refresh tokens only from the httpOnly cookie; never accept headers that could expose them to XSS. */
 function extractRefreshToken(req: Request): string | undefined {
   const cookies = req.cookies as unknown;
   if (cookies && typeof cookies === "object" && REFRESH_COOKIE_NAME in cookies) {

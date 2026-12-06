@@ -16,6 +16,7 @@ export interface MessageAttachmentResponse {
 }
 
 export interface MessageReactionSummary {
+  /** Writes are restricted to ALLOWED_MESSAGE_REACTIONS; legacy DB text remains representable. */
   emoji: string;
   count: number;
   userIds: string[];

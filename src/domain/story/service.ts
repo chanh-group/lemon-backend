@@ -243,9 +243,9 @@ export class StoryService {
     if (story) {
       await this.assertCanViewStory(story, userId, "STORY_VIEW_FORBIDDEN");
     } else {
-      // Story đã lưu trữ (mục "Lưu trữ" của chính chủ): chỉ chủ sở hữu mở lại được,
-      // khớp logic getMediaUrl. Người xem archive vẫn cần endpoint này để lấy lại
-      // reaction/view mới nhất cho trình xem.
+      // Archived stories (the owner's "Archive" section) can only be reopened by
+      // their owner, matching getMediaUrl. Archive viewers still need this endpoint
+      // to fetch the latest reactions and views for the viewer.
       const own = await this.storyRepo.findById(storyId);
       if (!own || !own.archivedAt || own.userId !== userId) {
         throw new BusinessError("STORY_NOT_FOUND");

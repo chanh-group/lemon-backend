@@ -13,6 +13,7 @@ import type { Redis } from "ioredis";
 import { UNREAD_TTL_SECONDS } from "../../utils/cache/constants.js";
 import { presenceUserKey, unreadCountKey } from "../../utils/cache/keys.js";
 import { RealtimeService } from "../realtime/service.js";
+import { REALTIME_EVENTS } from "../realtime/constants.js";
 import type { ConversationResponse } from "./dto/response.js";
 import type { ConversationMemberResponse } from "./dto/response.js";
 import { toConversationResponse } from "./dto/mapper.js";
@@ -215,7 +216,7 @@ export class ConversationService {
     });
     if (result.created) {
       const participantIds = await this.convRepo.getParticipantUserIds(result.conversation.id);
-      this.realtimeService.emitGroupEvent(participantIds, "conversation:created", {
+      this.realtimeService.emitGroupEvent(participantIds, REALTIME_EVENTS.CONVERSATION_CREATED, {
         conversationId: result.conversation.id,
       });
     }
@@ -256,8 +257,13 @@ export class ConversationService {
     }
     await this.convRepo.addGroupMembers(conversationId, actorId, memberIds);
     const userIds = await this.convRepo.getParticipantUserIds(conversationId);
-    this.realtimeService.emitGroupEvent(userIds, "conversation:updated", { conversationId });
-    this.realtimeService.emitGroupEvent(userIds, "member:added", { conversationId, memberIds });
+    this.realtimeService.emitGroupEvent(userIds, REALTIME_EVENTS.CONVERSATION_UPDATED, {
+      conversationId,
+    });
+    this.realtimeService.emitGroupEvent(userIds, REALTIME_EVENTS.MEMBER_ADDED, {
+      conversationId,
+      memberIds,
+    });
     return this.getById(conversationId, actorId);
   }
 
@@ -272,14 +278,14 @@ export class ConversationService {
     if (!target) throw new BusinessError("FORBIDDEN");
     await this.convRepo.removeGroupMember(conversationId, actorId, targetId);
     this.realtimeService.leaveConversation([targetId], conversationId);
-    this.realtimeService.emitGroupEvent([targetId], "member:removed", {
+    this.realtimeService.emitGroupEvent([targetId], REALTIME_EVENTS.MEMBER_REMOVED, {
       conversationId,
       userId: targetId,
       removedBy: actorId,
     });
     this.realtimeService.emitGroupEvent(
       await this.convRepo.getParticipantUserIds(conversationId),
-      "conversation:updated",
+      REALTIME_EVENTS.CONVERSATION_UPDATED,
       { conversationId },
     );
   }
@@ -288,7 +294,9 @@ export class ConversationService {
     await this.requireGroupManager(conversationId, actorId);
     await this.convRepo.updateGroup(conversationId, actorId, title);
     const memberIds = await this.convRepo.getParticipantUserIds(conversationId);
-    this.realtimeService.emitGroupEvent(memberIds, "conversation:updated", { conversationId });
+    this.realtimeService.emitGroupEvent(memberIds, REALTIME_EVENTS.CONVERSATION_UPDATED, {
+      conversationId,
+    });
   }
 
   async updateGroupAvatar(
@@ -300,7 +308,9 @@ export class ConversationService {
     await this.convRepo.updateGroupAvatar(conversationId, actorId, avatarUrl);
     try {
       const memberIds = await this.convRepo.getParticipantUserIds(conversationId);
-      this.realtimeService.emitGroupEvent(memberIds, "conversation:updated", { conversationId });
+      this.realtimeService.emitGroupEvent(memberIds, REALTIME_EVENTS.CONVERSATION_UPDATED, {
+        conversationId,
+      });
     } catch (err) {
       this.logger.warn("Group avatar saved but realtime notification failed", {
         err,
@@ -321,7 +331,7 @@ export class ConversationService {
     await this.convRepo.updateMemberRole(conversationId, actorId, targetId, role);
     this.realtimeService.emitGroupEvent(
       await this.convRepo.getParticipantUserIds(conversationId),
-      "member:role-changed",
+      REALTIME_EVENTS.MEMBER_ROLE_CHANGED,
       { conversationId, userId: targetId, role },
     );
   }
@@ -329,14 +339,14 @@ export class ConversationService {
   async leaveGroup(conversationId: string, userId: string) {
     const result = await this.convRepo.leaveGroup(conversationId, userId);
     this.realtimeService.leaveConversation([userId], conversationId);
-    this.realtimeService.emitGroupEvent([userId], "member:removed", {
+    this.realtimeService.emitGroupEvent([userId], REALTIME_EVENTS.MEMBER_REMOVED, {
       conversationId,
       userId,
       left: true,
     });
     this.realtimeService.emitGroupEvent(
       await this.convRepo.getParticipantUserIds(conversationId),
-      "conversation:updated",
+      REALTIME_EVENTS.CONVERSATION_UPDATED,
       { conversationId },
     );
     return result;
@@ -345,7 +355,9 @@ export class ConversationService {
   async disbandGroup(conversationId: string, actorId: string): Promise<void> {
     const memberIds = await this.convRepo.disbandGroup(conversationId, actorId);
     this.realtimeService.leaveConversation(memberIds, conversationId);
-    this.realtimeService.emitGroupEvent(memberIds, "conversation:disbanded", { conversationId });
+    this.realtimeService.emitGroupEvent(memberIds, REALTIME_EVENTS.CONVERSATION_DISBANDED, {
+      conversationId,
+    });
   }
 
   private joinParticipantsBestEffort(conversationId: string, participantIds: string[]): void {

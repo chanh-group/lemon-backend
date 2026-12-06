@@ -21,6 +21,7 @@ export interface StoryItemResponse {
   createdAt: Date;
   expiresAt: Date;
   hasViewed?: boolean;
+  /** New reactions use ALLOWED_STORY_EMOJIS; historical DB text remains representable. */
   myReaction?: string | null;
   myReactionKind?: StoryReactionKind | null;
   reactionsCount?: number;
@@ -34,6 +35,7 @@ export interface UserStoryFeedResponse {
 export interface StoryViewerResponse {
   user: UserSummary;
   viewedAt: Date;
+  /** New reactions use ALLOWED_STORY_EMOJIS; historical DB text remains representable. */
   reaction?: string | null;
   reactionKind?: StoryReactionKind | null;
 }
@@ -47,6 +49,7 @@ export interface StoryViewersListResponse {
 
 export interface StoryReactionResponse {
   user: UserSummary;
+  /** Writes are restricted to ALLOWED_STORY_EMOJIS; legacy DB text remains representable. */
   emoji: string;
   kind: StoryReactionKind;
   createdAt: Date;
@@ -55,6 +58,7 @@ export interface StoryReactionResponse {
 /** Reaction of the calling user on a story. */
 export interface MyStoryReactionResponse {
   storyId: string;
+  /** Writes are restricted to ALLOWED_STORY_EMOJIS; legacy DB text remains representable. */
   emoji: string;
   kind: StoryReactionKind;
   createdAt: Date;

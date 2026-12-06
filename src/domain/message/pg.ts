@@ -480,6 +480,20 @@ export class MessagePgRepository implements MessageRepository {
             ? sql`AND ROW(t.created_at, t.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
             : sql``;
           const order = after ? sql`ASC NULLS FIRST` : sql`DESC NULLS LAST`;
+          const visibleToViewer = (record: "m" | "t") =>
+            messageVisibleToParticipant(
+              sql`${sql.raw(`${record}.conversation_id`)} = cp.conversation_id`,
+              {
+                createdAt: sql.raw(`${record}.created_at`),
+                id: sql.raw(`${record}.id`),
+              },
+              {
+                messageId: sql`cp.history_boundary_message_id`,
+                createdAt: sql`cp.history_boundary_created_at`,
+                wasEmpty: sql`cp.history_boundary_was_empty`,
+                joinedAt: sql`cp.joined_at`,
+              },
+            );
           const page = await tx.execute<{
             id: string;
             source: "message" | "tombstone";
@@ -510,11 +524,8 @@ export class MessagePgRepository implements MessageRepository {
         FROM messages m JOIN conversation_participants cp
           ON cp.conversation_id = m.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
         WHERE m.conversation_id = ${conversationId}::uuid
-          AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = m.id AND h.user_id = ${viewerId}::uuid)
-          AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
-               AND ROW(m.created_at, m.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
-            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
-            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND m.created_at > cp.joined_at))
+          AND ${messageNotHiddenForViewer(sql`m.id`, sql`${viewerId}::uuid`)}
+          AND ${visibleToViewer("m")}
           ${beforeMessageClause} ${afterMessageClause}
         ORDER BY m.created_at ${order}, m.id ${order}
         LIMIT ${queryLimit + 1})
@@ -523,11 +534,8 @@ export class MessagePgRepository implements MessageRepository {
         FROM message_tombstones t JOIN conversation_participants cp
           ON cp.conversation_id = t.conversation_id AND cp.user_id = ${viewerId}::uuid AND cp.left_at IS NULL
         WHERE t.conversation_id = ${conversationId}::uuid
-          AND NOT EXISTS (SELECT 1 FROM message_hidden_for_users h WHERE h.message_id = t.id AND h.user_id = ${viewerId}::uuid)
-          AND ((cp.history_boundary_message_id IS NOT NULL AND cp.history_boundary_created_at IS NOT NULL
-               AND ROW(t.created_at, t.id) > ROW(cp.history_boundary_created_at, cp.history_boundary_message_id))
-            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = true)
-            OR (cp.history_boundary_message_id IS NULL AND cp.history_boundary_was_empty = false AND t.created_at > cp.joined_at))
+          AND ${messageNotHiddenForViewer(sql`t.id`, sql`${viewerId}::uuid`)}
+          AND ${visibleToViewer("t")}
           ${beforeTombstoneClause} ${afterTombstoneClause}
         ORDER BY t.created_at ${order}, t.id ${order}
         LIMIT ${queryLimit + 1})
@@ -796,26 +804,40 @@ export class MessagePgRepository implements MessageRepository {
         .limit(1);
       if (!participant) throw new BusinessError("MESSAGE_NOT_FOUND");
 
-      // Re-check the message after taking the conversation/participant locks.
-      // Do not exclude an existing hidden row: DELETE /for-me is idempotent.
-      const boundary = participant.historyBoundaryMessageId
-        ? sql`${participant.historyBoundaryCreatedAt}::timestamptz IS NOT NULL
-             AND ROW(record.created_at, record.id) >
-               ROW(${participant.historyBoundaryCreatedAt}::timestamptz, ${participant.historyBoundaryMessageId}::uuid)`
-        : participant.historyBoundaryWasEmpty
-          ? sql`true`
-          : sql`record.created_at > ${participant.joinedAt}`;
-      const [eligible] = live
-        ? await tx
-            .execute<{ id: string }>(sql`SELECT record.id FROM messages record
-            WHERE record.id = ${messageId}::uuid AND record.conversation_id = ${message.conversationId}::uuid
-              AND ${boundary} FOR SHARE`)
-            .then((result) => result.rows)
+      // A revoke may replace the live row with a tombstone while this transaction
+      // waits for the conversation lock, so resolve the current storage row again.
+      const [currentLive] = await tx
+        .select({ conversationId: messages.conversationId })
+        .from(messages)
+        .where(eq(messages.id, messageId))
+        .limit(1);
+      const [currentTombstone] = currentLive
+        ? [undefined]
         : await tx
-            .execute<{ id: string }>(sql`SELECT record.id FROM message_tombstones record
-            WHERE record.id = ${messageId}::uuid AND record.conversation_id = ${message.conversationId}::uuid
-              AND ${boundary} FOR SHARE`)
-            .then((result) => result.rows);
+            .select({ conversationId: messageTombstones.conversationId })
+            .from(messageTombstones)
+            .where(eq(messageTombstones.id, messageId))
+            .limit(1);
+      if (!currentLive && !currentTombstone) throw new BusinessError("MESSAGE_NOT_FOUND");
+
+      // Do not exclude an existing hidden row: DELETE /for-me is idempotent.
+      const visible = messageVisibleToParticipant(
+        sql`record.conversation_id = ${message.conversationId}::uuid`,
+        { createdAt: sql.raw("record.created_at"), id: sql.raw("record.id") },
+        {
+          messageId: sql`${participant.historyBoundaryMessageId}::uuid`,
+          createdAt: sql`${participant.historyBoundaryCreatedAt}::timestamptz`,
+          wasEmpty: sql`${participant.historyBoundaryWasEmpty}`,
+          joinedAt: sql`${participant.joinedAt}::timestamptz`,
+        },
+      );
+      const eligibleTable = currentLive ? "messages" : "message_tombstones";
+      const { rows: eligibleRows } = await tx.execute<{ id: string }>(sql`
+        SELECT record.id FROM ${sql.raw(eligibleTable)} record
+        WHERE record.id = ${messageId}::uuid AND ${visible}
+        FOR SHARE
+      `);
+      const [eligible] = eligibleRows;
       if (!eligible) throw new BusinessError("MESSAGE_NOT_FOUND");
 
       const [inserted] = await tx
