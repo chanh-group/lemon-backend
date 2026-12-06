@@ -120,7 +120,14 @@ function makeDb() {
     delete: deleteMock,
     execute: txExecuteMock,
   };
-  const transactionMock = vi.fn((cb: (t: typeof tx) => Promise<unknown>) => cb(tx));
+  const transactionMock = vi.fn(
+    (
+      cb: (t: typeof tx) => Promise<unknown>,
+      _config?: {
+        isolationLevel?: "read uncommitted" | "read committed" | "repeatable read" | "serializable";
+      },
+    ) => cb(tx),
+  );
   const db = {
     select: dbSelect.selectMock,
     transaction: transactionMock,
@@ -610,8 +617,8 @@ describe("MessagePgRepository.findTimeline", () => {
     expect(transactionMock).not.toHaveBeenCalled();
   });
 
-  it("rejects a viewer without current membership", async () => {
-    const { db, txSelect, txExecuteMock } = makeDb();
+  it("uses a repeatable-read snapshot and locks membership before reading the timeline", async () => {
+    const { db, txSelect, txExecuteMock, transactionMock } = makeDb();
     txSelect.limitMock.mockResolvedValueOnce([]);
     const repo = new MessagePgRepository(db);
     await expect(repo.findTimeline(conversationId, senderId)).resolves.toEqual({
@@ -621,6 +628,49 @@ describe("MessagePgRepository.findTimeline", () => {
     });
     expect(txExecuteMock).not.toHaveBeenCalled();
     expect(txSelect.forMock).toHaveBeenCalledWith("share");
+    expect(transactionMock.mock.calls[0][1]).toEqual({ isolationLevel: "repeatable read" });
+  });
+
+  it("retries a wrapped serialization failure and reruns the whole transaction", async () => {
+    const { db, txSelect, transactionMock } = makeDb();
+    const serializationFailure = new Error("transaction failed", { cause: { code: "40001" } });
+    transactionMock.mockRejectedValueOnce(serializationFailure);
+    txSelect.limitMock.mockResolvedValueOnce([]);
+    const repo = new MessagePgRepository(db);
+
+    await expect(repo.findTimeline(conversationId, senderId)).resolves.toMatchObject({
+      authorized: false,
+    });
+
+    expect(transactionMock).toHaveBeenCalledTimes(2);
+    expect(transactionMock.mock.calls[0][1]).toEqual({ isolationLevel: "repeatable read" });
+    expect(transactionMock.mock.calls[1][1]).toEqual({ isolationLevel: "repeatable read" });
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after the bounded number of serialization retries", async () => {
+    const { db, transactionMock } = makeDb();
+    const failures = [1, 2, 3].map(() => ({ code: "40001" }));
+    transactionMock
+      .mockRejectedValueOnce(failures[0])
+      .mockRejectedValueOnce(failures[1])
+      .mockRejectedValueOnce(failures[2]);
+    const repo = new MessagePgRepository(db);
+
+    await expect(repo.findTimeline(conversationId, senderId)).rejects.toBe(failures[2]);
+
+    expect(transactionMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry unrelated transaction errors", async () => {
+    const { db, transactionMock } = makeDb();
+    const failure = { code: "08006", message: "connection failure" };
+    transactionMock.mockRejectedValueOnce(failure);
+    const repo = new MessagePgRepository(db);
+
+    await expect(repo.findTimeline(conversationId, senderId)).rejects.toBe(failure);
+
+    expect(transactionMock).toHaveBeenCalledOnce();
   });
 
   it("applies viewer boundary, per-user hiding and both cursor bounds in one page query", async () => {
@@ -778,6 +828,7 @@ describe("MessagePgRepository.findTimeline", () => {
     expect(result.items[0].call?.startedAt).toBeInstanceOf(Date);
     expect(txExecuteMock).toHaveBeenCalledTimes(2); // page + one batched detail query
     expect(transactionMock).toHaveBeenCalledTimes(1);
+    expect(transactionMock.mock.calls[0][1]).toEqual({ isolationLevel: "repeatable read" });
     expect(txSelect.selectMock).toHaveBeenCalledTimes(1); // membership only
     const details = render(txExecuteMock.mock.calls[1][0]);
     expect(details.sql).toContain("UNION ALL");

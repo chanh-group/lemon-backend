@@ -40,6 +40,7 @@ import type {
   ReplyTargetMessage,
 } from "./repository.js";
 import type { StoryPreview } from "../story/types.js";
+
 import {
   type Message,
   type MessageAttachment,
@@ -54,6 +55,20 @@ import {
   messages,
 } from "./schema.js";
 import { groupReactions } from "./dto/mapper.js";
+
+const MAX_TIMELINE_TRANSACTION_ATTEMPTS = 3;
+
+// Only 40001 is retryable here: this read takes its single lock (the membership
+// FOR SHARE) first and never waits on another lock, so 40P01 deadlock cannot
+// occur. Widen the predicate if a second locking statement is ever added.
+function isSerializationFailure(error: unknown): boolean {
+  const cause =
+    typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
+  const code =
+    (typeof error === "object" && error !== null && "code" in error ? error.code : undefined) ??
+    (typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined);
+  return code === "40001";
+}
 
 function revokedMessage(row: MessageTombstone): Message {
   return {
@@ -429,64 +444,66 @@ export class MessagePgRepository implements MessageRepository {
     if (!viewerId) return { items: [], hasMore: false, authorized: false };
     // Keep the membership row stable until the content and attachments have
     // been loaded. A concurrent removal must not land between the two reads.
-    return this.db.transaction(async (tx) => {
-      const [membership] = await tx
-        .select({ id: conversationParticipants.conversationId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, conversationId),
-            eq(conversationParticipants.userId, viewerId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
-      if (!membership) {
-        return { items: [], hasMore: false, authorized: false };
-      }
+    const readTimeline = () =>
+      this.db.transaction(
+        async (tx) => {
+          const [membership] = await tx
+            .select({ id: conversationParticipants.conversationId })
+            .from(conversationParticipants)
+            .where(
+              and(
+                eq(conversationParticipants.conversationId, conversationId),
+                eq(conversationParticipants.userId, viewerId),
+                isNull(conversationParticipants.leftAt),
+              ),
+            )
+            .for("share")
+            .limit(1);
+          if (!membership) {
+            return { items: [], hasMore: false, authorized: false };
+          }
 
-      const anchorAt = (id: string) => sql`COALESCE(
+          const anchorAt = (id: string) => sql`COALESCE(
       (SELECT created_at FROM messages WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid),
       (SELECT created_at FROM message_tombstones WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid)
     )`;
-      const beforeMessageClause = cursor
-        ? sql`AND ROW(m.created_at, m.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
-        : sql``;
-      const beforeTombstoneClause = cursor
-        ? sql`AND ROW(t.created_at, t.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
-        : sql``;
-      const afterMessageClause = after
-        ? sql`AND ROW(m.created_at, m.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
-        : sql``;
-      const afterTombstoneClause = after
-        ? sql`AND ROW(t.created_at, t.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
-        : sql``;
-      const order = after ? sql`ASC NULLS FIRST` : sql`DESC NULLS LAST`;
-      const page = await tx.execute<{
-        id: string;
-        source: "message" | "tombstone";
-        message_id: string | null;
-        message_conversation_id: string | null;
-        message_sender_id: string | null;
-        message_kind: Message["kind"] | null;
-        message_body: string | null;
-        message_reply_to_id: string | null;
-        message_story_id: string | null;
-        message_call_id: string | null;
-        message_story_preview: Message["storyPreview"] | null;
-        message_client_msg_id: string | null;
-        message_is_forwarded: boolean | null;
-        message_edited_at: string | null;
-        message_deleted_at: string | null;
-        message_created_at: string | null;
-        tombstone_id: string | null;
-        tombstone_conversation_id: string | null;
-        tombstone_sender_id: string | null;
-        tombstone_kind: Message["kind"] | null;
-        tombstone_created_at: string | null;
-        tombstone_deleted_at: string | null;
-      }>(sql`
+          const beforeMessageClause = cursor
+            ? sql`AND ROW(m.created_at, m.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
+            : sql``;
+          const beforeTombstoneClause = cursor
+            ? sql`AND ROW(t.created_at, t.id) < ROW(${anchorAt(cursor)}, ${cursor}::uuid)`
+            : sql``;
+          const afterMessageClause = after
+            ? sql`AND ROW(m.created_at, m.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
+            : sql``;
+          const afterTombstoneClause = after
+            ? sql`AND ROW(t.created_at, t.id) > ROW(${anchorAt(after)}, ${after}::uuid)`
+            : sql``;
+          const order = after ? sql`ASC NULLS FIRST` : sql`DESC NULLS LAST`;
+          const page = await tx.execute<{
+            id: string;
+            source: "message" | "tombstone";
+            message_id: string | null;
+            message_conversation_id: string | null;
+            message_sender_id: string | null;
+            message_kind: Message["kind"] | null;
+            message_body: string | null;
+            message_reply_to_id: string | null;
+            message_story_id: string | null;
+            message_call_id: string | null;
+            message_story_preview: Message["storyPreview"] | null;
+            message_client_msg_id: string | null;
+            message_is_forwarded: boolean | null;
+            message_edited_at: string | null;
+            message_deleted_at: string | null;
+            message_created_at: string | null;
+            tombstone_id: string | null;
+            tombstone_conversation_id: string | null;
+            tombstone_sender_id: string | null;
+            tombstone_kind: Message["kind"] | null;
+            tombstone_created_at: string | null;
+            tombstone_deleted_at: string | null;
+          }>(sql`
       WITH feed AS (
         SELECT feed.id, feed.created_at, feed.source FROM (
         (SELECT m.id, m.created_at, 'message'::text AS source
@@ -544,89 +561,89 @@ export class MessagePgRepository implements MessageRepository {
       LEFT JOIN message_tombstones t ON feed.source = 'tombstone' AND t.id = feed.id
       ORDER BY feed.created_at ${order}, feed.id ${order}
     `);
-      const pageRows = page.rows;
-      const hasMore = pageRows.length > queryLimit;
-      const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
-      const items = selected.flatMap((row) => {
-        if (row.message_id) {
-          return [
-            {
-              id: row.message_id,
-              conversationId: row.message_conversation_id!,
-              senderId: row.message_sender_id!,
-              kind: row.message_kind!,
-              body: row.message_body,
-              replyToId: row.message_reply_to_id,
-              storyId: row.message_story_id,
-              callId: row.message_call_id,
-              storyPreview: row.message_story_preview,
-              clientMsgId: row.message_client_msg_id,
-              isForwarded: row.message_is_forwarded!,
-              editedAt: row.message_edited_at ? new Date(row.message_edited_at) : null,
-              deletedAt: row.message_deleted_at ? new Date(row.message_deleted_at) : null,
-              // Raw execute returns pg text timestamps; normalize to Date so the
-              // timeline serializes ISO like every other endpoint.
-              createdAt: new Date(row.message_created_at!),
-            } satisfies Message,
-          ];
-        }
-        if (row.tombstone_id) {
-          return [
-            revokedMessage({
-              id: row.tombstone_id,
-              conversationId: row.tombstone_conversation_id!,
-              senderId: row.tombstone_sender_id!,
-              kind: row.tombstone_kind!,
-              // shortcut: revokedMessage drops clientMsgId and contentCategory; substitute
-              // placeholders until it surfaces either field, then hydrate them for real.
-              clientMsgId: null,
-              contentCategory: "UNKNOWN",
-              createdAt: new Date(row.tombstone_created_at!),
-              deletedAt: new Date(row.tombstone_deleted_at!),
-            }),
-          ];
-        }
-        return [];
-      });
-      const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
+          const pageRows = page.rows;
+          const hasMore = pageRows.length > queryLimit;
+          const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
+          const items = selected.flatMap((row) => {
+            if (row.message_id) {
+              return [
+                {
+                  id: row.message_id,
+                  conversationId: row.message_conversation_id!,
+                  senderId: row.message_sender_id!,
+                  kind: row.message_kind!,
+                  body: row.message_body,
+                  replyToId: row.message_reply_to_id,
+                  storyId: row.message_story_id,
+                  callId: row.message_call_id,
+                  storyPreview: row.message_story_preview,
+                  clientMsgId: row.message_client_msg_id,
+                  isForwarded: row.message_is_forwarded!,
+                  editedAt: row.message_edited_at ? new Date(row.message_edited_at) : null,
+                  deletedAt: row.message_deleted_at ? new Date(row.message_deleted_at) : null,
+                  // Raw execute returns pg text timestamps; normalize to Date so the
+                  // timeline serializes ISO like every other endpoint.
+                  createdAt: new Date(row.message_created_at!),
+                } satisfies Message,
+              ];
+            }
+            if (row.tombstone_id) {
+              return [
+                revokedMessage({
+                  id: row.tombstone_id,
+                  conversationId: row.tombstone_conversation_id!,
+                  senderId: row.tombstone_sender_id!,
+                  kind: row.tombstone_kind!,
+                  // shortcut: revokedMessage drops clientMsgId and contentCategory; substitute
+                  // placeholders until it surfaces either field, then hydrate them for real.
+                  clientMsgId: null,
+                  contentCategory: "UNKNOWN",
+                  createdAt: new Date(row.tombstone_created_at!),
+                  deletedAt: new Date(row.tombstone_deleted_at!),
+                }),
+              ];
+            }
+            return [];
+          });
+          const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
 
-      if (items.length === 0) {
-        return {
-          items: [],
-          nextCursor,
-          hasMore,
-          authorized: true,
-        };
-      }
+          if (items.length === 0) {
+            return {
+              items: [],
+              nextCursor,
+              hasMore,
+              authorized: true,
+            };
+          }
 
-      const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
-      if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
-      const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
-      const details = await tx.execute<{
-        detail_type: "attachment" | "reaction" | "call";
-        message_id: string;
-        id: string | null;
-        kind: string | null;
-        object_key: string | null;
-        file_name: string | null;
-        mime_type: string | null;
-        size_bytes: number | string | null;
-        width: number | null;
-        height: number | null;
-        duration_ms: number | null;
-        user_id: string | null;
-        emoji: string | null;
-        conversation_id: string | null;
-        caller_id: string | null;
-        callee_id: string | null;
-        media: string | null;
-        status: string | null;
-        started_at: Date | string | null;
-        answered_at: Date | string | null;
-        ended_at: Date | string | null;
-        end_reason: string | null;
-        duration_secs: number | null;
-      }>(sql`
+          const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
+          if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
+          const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
+          const details = await tx.execute<{
+            detail_type: "attachment" | "reaction" | "call";
+            message_id: string;
+            id: string | null;
+            kind: string | null;
+            object_key: string | null;
+            file_name: string | null;
+            mime_type: string | null;
+            size_bytes: number | string | null;
+            width: number | null;
+            height: number | null;
+            duration_ms: number | null;
+            user_id: string | null;
+            emoji: string | null;
+            conversation_id: string | null;
+            caller_id: string | null;
+            callee_id: string | null;
+            media: string | null;
+            status: string | null;
+            started_at: Date | string | null;
+            answered_at: Date | string | null;
+            ended_at: Date | string | null;
+            end_reason: string | null;
+            duration_secs: number | null;
+          }>(sql`
         SELECT 'attachment'::text AS detail_type, message_attachments.message_id, message_attachments.id,
           message_attachments.kind::text AS kind, message_attachments.object_key,
           message_attachments.file_name, message_attachments.mime_type,
@@ -660,62 +677,74 @@ export class MessagePgRepository implements MessageRepository {
         WHERE ${inArray(calls.id, callIds)}
       `);
 
-      const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
-      const reactionsByMessageId = new Map<string, ReactionResponseSource[]>();
-      const callsById = new Map<
-        string,
-        NonNullable<MessageWithAttachments["call"]> & { conversationId: string }
-      >();
-      for (const row of details.rows) {
-        if (row.detail_type === "attachment") {
-          const list = attachmentsByMessageId.get(row.message_id) ?? [];
-          list.push({
-            id: row.id!,
-            messageId: row.message_id,
-            kind: row.kind as AttachmentResponseSource["kind"],
-            objectKey: row.object_key!,
-            fileName: row.file_name!,
-            mimeType: row.mime_type!,
-            sizeBytes: Number(row.size_bytes),
-            width: row.width,
-            height: row.height,
-            durationMs: row.duration_ms,
-          });
-          attachmentsByMessageId.set(row.message_id, list);
-        } else if (row.detail_type === "reaction") {
-          const list = reactionsByMessageId.get(row.message_id) ?? [];
-          list.push({ messageId: row.message_id, userId: row.user_id!, emoji: row.emoji! });
-          reactionsByMessageId.set(row.message_id, list);
-        } else {
-          callsById.set(row.id!, {
-            id: row.id!,
-            conversationId: row.conversation_id!,
-            callerId: row.caller_id!,
-            calleeId: row.callee_id!,
-            media: row.media as NonNullable<MessageWithAttachments["call"]>["media"],
-            status: row.status as NonNullable<MessageWithAttachments["call"]>["status"],
-            startedAt: new Date(row.started_at!),
-            answeredAt: row.answered_at ? new Date(row.answered_at) : null,
-            endedAt: row.ended_at ? new Date(row.ended_at) : null,
-            endReason: row.end_reason,
-            durationSecs: row.duration_secs,
-          });
+          const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
+          const reactionsByMessageId = new Map<string, ReactionResponseSource[]>();
+          const callsById = new Map<
+            string,
+            NonNullable<MessageWithAttachments["call"]> & { conversationId: string }
+          >();
+          for (const row of details.rows) {
+            if (row.detail_type === "attachment") {
+              const list = attachmentsByMessageId.get(row.message_id) ?? [];
+              list.push({
+                id: row.id!,
+                messageId: row.message_id,
+                kind: row.kind as AttachmentResponseSource["kind"],
+                objectKey: row.object_key!,
+                fileName: row.file_name!,
+                mimeType: row.mime_type!,
+                sizeBytes: Number(row.size_bytes),
+                width: row.width,
+                height: row.height,
+                durationMs: row.duration_ms,
+              });
+              attachmentsByMessageId.set(row.message_id, list);
+            } else if (row.detail_type === "reaction") {
+              const list = reactionsByMessageId.get(row.message_id) ?? [];
+              list.push({ messageId: row.message_id, userId: row.user_id!, emoji: row.emoji! });
+              reactionsByMessageId.set(row.message_id, list);
+            } else {
+              callsById.set(row.id!, {
+                id: row.id!,
+                conversationId: row.conversation_id!,
+                callerId: row.caller_id!,
+                calleeId: row.callee_id!,
+                media: row.media as NonNullable<MessageWithAttachments["call"]>["media"],
+                status: row.status as NonNullable<MessageWithAttachments["call"]>["status"],
+                startedAt: new Date(row.started_at!),
+                answeredAt: row.answered_at ? new Date(row.answered_at) : null,
+                endedAt: row.ended_at ? new Date(row.ended_at) : null,
+                endReason: row.end_reason,
+                durationSecs: row.duration_secs,
+              });
+            }
+          }
+          const itemsWithAttachments = items.map((m) => ({
+            ...m,
+            attachments: attachmentsByMessageId.get(m.id) ?? [],
+            reactions: reactionsByMessageId.get(m.id) ?? [],
+            call: m.callId ? callsById.get(m.callId) : undefined,
+          }));
+
+          return {
+            items: itemsWithAttachments,
+            nextCursor,
+            hasMore,
+            authorized: true,
+          };
+        },
+        { isolationLevel: "repeatable read" },
+      );
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await readTimeline();
+      } catch (error) {
+        if (attempt >= MAX_TIMELINE_TRANSACTION_ATTEMPTS || !isSerializationFailure(error)) {
+          throw error;
         }
       }
-      const itemsWithAttachments = items.map((m) => ({
-        ...m,
-        attachments: attachmentsByMessageId.get(m.id) ?? [],
-        reactions: reactionsByMessageId.get(m.id) ?? [],
-        call: m.callId ? callsById.get(m.callId) : undefined,
-      }));
-
-      return {
-        items: itemsWithAttachments,
-        nextCursor,
-        hasMore,
-        authorized: true,
-      };
-    });
+    }
   }
 
   async hideForUser(
