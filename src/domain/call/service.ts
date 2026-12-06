@@ -110,6 +110,10 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     return get_env("LIVEKIT_URL", "ws://localhost:7880");
   }
 
+  private get livekitPublicUrl(): string {
+    return get_env("LIVEKIT_PUBLIC_URL", this.livekitUrl);
+  }
+
   private get livekitApiKey(): string {
     return get_env("LIVEKIT_API_KEY", "devkey");
   }
@@ -139,7 +143,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     const token = await at.toJwt();
     return {
-      serverUrl: this.livekitUrl,
+      serverUrl: this.livekitPublicUrl,
       room: callId,
       token,
     };

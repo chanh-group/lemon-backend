@@ -55,7 +55,7 @@ services:
     image: lemon-backend:local
     build: .
     ports:
-      - "${API_PORT:-3000}:3000"
+      - "127.0.0.1:${API_PORT:-3000}:3000"
     # S3/R2, SMTP... lấy từ .env thật; biến trong `environment` bên dưới vẫn thắng.
     env_file:
       - path: .env
@@ -80,5 +80,24 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  caddy:
+    profiles: ["proxy"]
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-api.lnguienl.online}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:
