@@ -179,6 +179,41 @@ describe.skipIf(!databaseUrl)("hide for user racing hard revoke on PostgreSQL", 
     }
   });
 
+  it("keeps a committed hide when the message is revoked afterwards", async () => {
+    const hiddenMessageId = uuidv7();
+    await db.insert(messages).values({
+      id: hiddenMessageId,
+      conversationId,
+      senderId,
+      kind: "TEXT",
+      body: "hidden before revoke",
+    });
+
+    await expect(hideRepo.hideForUser(hiddenMessageId, viewerId)).resolves.toMatchObject({
+      conversationId,
+      inserted: true,
+    });
+    await expect(revokeRepo.softDelete(hiddenMessageId, senderId)).resolves.toMatchObject({
+      id: hiddenMessageId,
+    });
+
+    // The hide row must survive the live→tombstone swap: it has no FK cascade
+    // to messages on purpose, or the tombstone would resurface for the hider.
+    const hiddenRows = await db
+      .select({ messageId: messageHiddenForUsers.messageId })
+      .from(messageHiddenForUsers)
+      .where(
+        and(
+          eq(messageHiddenForUsers.messageId, hiddenMessageId),
+          eq(messageHiddenForUsers.userId, viewerId),
+        ),
+      );
+    expect(hiddenRows).toEqual([{ messageId: hiddenMessageId }]);
+    expect(
+      (await hideRepo.findTimeline(conversationId, viewerId)).items.map(({ id }) => id),
+    ).not.toContain(hiddenMessageId);
+  });
+
   async function waitForBlockedQuery(
     operationPool: Pool,
     applicationName: string,
