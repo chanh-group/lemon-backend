@@ -679,39 +679,74 @@ describe("MessagePgRepository.findTimeline", () => {
     const { db, txSelect, txExecuteMock, transactionMock } = makeDb();
     const callId = "0193a2b1-0000-7000-8000-000000000050";
     const call = { id: callId, media: "VOICE" };
-    txSelect.limitMock
-      .mockResolvedValueOnce([{ id: conversationId }])
-      .mockResolvedValueOnce([attachmentRow])
-      .mockResolvedValueOnce([reactionRow])
-      .mockResolvedValueOnce([call]);
-    txExecuteMock.mockResolvedValueOnce({
-      rows: [
-        {
-          id: messageId,
-          source: "message",
-          message_id: messageId,
-          message_conversation_id: conversationId,
-          message_sender_id: senderId,
-          message_kind: "CALL",
-          message_body: null,
-          message_reply_to_id: null,
-          message_story_id: null,
-          message_call_id: callId,
-          message_story_preview: null,
-          message_client_msg_id: clientMsgId,
-          message_is_forwarded: false,
-          message_edited_at: null,
-          message_deleted_at: null,
-          message_created_at: existingRow.createdAt,
-          tombstone_id: null,
-          tombstone_conversation_id: null,
-          tombstone_sender_id: null,
-          tombstone_kind: null,
-          tombstone_created_at: null,
-          tombstone_deleted_at: null,
-        },
-      ],
-    });
+    txSelect.limitMock.mockResolvedValueOnce([{ id: conversationId }]);
+    txExecuteMock
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: messageId,
+            source: "message",
+            message_id: messageId,
+            message_conversation_id: conversationId,
+            message_sender_id: senderId,
+            message_kind: "CALL",
+            message_body: null,
+            message_reply_to_id: null,
+            message_story_id: null,
+            message_call_id: callId,
+            message_story_preview: null,
+            message_client_msg_id: clientMsgId,
+            message_is_forwarded: false,
+            message_edited_at: null,
+            message_deleted_at: null,
+            message_created_at: existingRow.createdAt,
+            tombstone_id: null,
+            tombstone_conversation_id: null,
+            tombstone_sender_id: null,
+            tombstone_kind: null,
+            tombstone_created_at: null,
+            tombstone_deleted_at: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            detail_type: "attachment",
+            message_id: messageId,
+            id: attachmentRow.id,
+            kind: attachmentRow.kind,
+            object_key: attachmentRow.objectKey,
+            file_name: attachmentRow.fileName,
+            mime_type: attachmentRow.mimeType,
+            size_bytes: String(attachmentRow.sizeBytes),
+            width: attachmentRow.width,
+            height: attachmentRow.height,
+            duration_ms: attachmentRow.durationMs,
+          },
+          {
+            detail_type: "reaction",
+            message_id: messageId,
+            user_id: reactionRow.userId,
+            emoji: reactionRow.emoji,
+          },
+          {
+            detail_type: "call",
+            message_id: callId,
+            id: callId,
+            conversation_id: conversationId,
+            caller_id: senderId,
+            callee_id: partnerId,
+            media: "VOICE",
+            status: "COMPLETED",
+            started_at: "2026-10-19T01:00:00.000Z",
+            answered_at: "2026-10-19T01:01:00.000Z",
+            ended_at: "2026-10-19T01:02:00.000Z",
+            end_reason: "NORMAL",
+            duration_secs: 60,
+          },
+        ],
+      });
     const repo = new MessagePgRepository(db);
 
     const result = await repo.findTimeline(conversationId, senderId);
@@ -724,15 +759,39 @@ describe("MessagePgRepository.findTimeline", () => {
         callId,
         attachments: [{ id: attachmentRow.id, objectKey: attachmentRow.objectKey }],
         reactions: [{ messageId, userId: senderId, emoji: "❤️" }],
-        call,
+        call: {
+          ...call,
+          conversationId,
+          callerId: senderId,
+          calleeId: partnerId,
+          status: "COMPLETED",
+          startedAt: new Date("2026-10-19T01:00:00.000Z"),
+          answeredAt: new Date("2026-10-19T01:01:00.000Z"),
+          endedAt: new Date("2026-10-19T01:02:00.000Z"),
+          endReason: "NORMAL",
+          durationSecs: 60,
+        },
       },
     ]);
-    expect(txExecuteMock).toHaveBeenCalledTimes(1);
+    expect(result.items[0].attachments?.[0].sizeBytes).toBe(attachmentRow.sizeBytes);
+    expect(result.items[0].createdAt).toBeInstanceOf(Date);
+    expect(result.items[0].call?.startedAt).toBeInstanceOf(Date);
+    expect(txExecuteMock).toHaveBeenCalledTimes(2); // page + one batched detail query
     expect(transactionMock).toHaveBeenCalledTimes(1);
-    expect(txSelect.selectMock).toHaveBeenCalledTimes(4); // membership + 3 batched detail reads
-    const callProjection = txSelect.selectMock.mock.calls[3][0] as Record<string, unknown>;
-    expect(callProjection).toHaveProperty("durationSecs");
-    expect(callProjection).not.toHaveProperty("*");
+    expect(txSelect.selectMock).toHaveBeenCalledTimes(1); // membership only
+    const details = render(txExecuteMock.mock.calls[1][0]);
+    expect(details.sql).toContain("UNION ALL");
+    const detailsSql = details.sql.toLowerCase();
+    expect(detailsSql).toContain(
+      'from message_attachments\n        where "message_attachments"."message_id" in',
+    );
+    expect(detailsSql).toContain(
+      'from message_reactions\n        where "message_reactions"."message_id" in',
+    );
+    expect(detailsSql).toContain('from calls\n        where "calls"."id" in');
+    expect(details.sql).not.toMatch(/SELECT\s+\*/i);
+    expect(details.params).toContain(messageId);
+    expect(details.params).toContain(callId);
   });
 
   it("clamps requested page size and over-fetches to detect more rows", async () => {

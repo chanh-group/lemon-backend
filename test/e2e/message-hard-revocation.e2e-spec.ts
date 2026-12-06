@@ -204,6 +204,178 @@ describe.skipIf(!databaseUrl)("hard revoke with PostgreSQL", () => {
     }
   });
 
+  it("loads timeline details independently without multiplying ordered message rows", async () => {
+    const groupId = uuidv7();
+    const [oldestTieId, middleTieId, newestTieId] = [uuidv7(), uuidv7(), uuidv7()].sort();
+    const plainId = uuidv7();
+    const richId = uuidv7();
+    const [richCallId, emptyCallId] = [uuidv7(), uuidv7()];
+    const [richCallMessageId, emptyCallMessageId] = [newestTieId, middleTieId];
+    const tombstoneId = oldestTieId;
+    const tieTime = sql`'2026-02-03 04:05:06.000300+00'::timestamptz`;
+    await db
+      .insert(conversations)
+      .values({ id: groupId, kind: "GROUP", title: "Detail hydration", creatorId: senderId });
+    try {
+      await db.insert(conversationParticipants).values([
+        { conversationId: groupId, userId: senderId, role: "ADMIN", historyBoundaryWasEmpty: true },
+        { conversationId: groupId, userId: memberId, historyBoundaryWasEmpty: true },
+      ]);
+      await db.insert(calls).values([
+        {
+          id: richCallId,
+          conversationId: groupId,
+          callerId: senderId,
+          calleeId: memberId,
+          media: "VIDEO",
+          status: "COMPLETED",
+          startedAt: new Date("2026-02-03T04:05:06.000Z"),
+          answeredAt: new Date("2026-02-03T04:05:08.000Z"),
+          endedAt: new Date("2026-02-03T04:05:11.000Z"),
+          endReason: "completed",
+        },
+        {
+          id: emptyCallId,
+          conversationId: groupId,
+          callerId: memberId,
+          calleeId: senderId,
+          media: "VOICE",
+          status: "MISSED",
+          startedAt: new Date("2026-02-03T04:05:12.000Z"),
+          endReason: "no_answer",
+        },
+      ]);
+      await db.insert(messages).values([
+        {
+          id: plainId,
+          conversationId: groupId,
+          senderId,
+          body: "no details",
+          createdAt: sql`'2026-02-03 04:05:06.000100+00'::timestamptz`,
+        },
+        {
+          id: richId,
+          conversationId: groupId,
+          senderId,
+          body: "multiple details",
+          createdAt: sql`'2026-02-03 04:05:06.000200+00'::timestamptz`,
+        },
+        {
+          id: richCallMessageId,
+          conversationId: groupId,
+          senderId,
+          kind: "CALL",
+          callId: richCallId,
+          createdAt: tieTime,
+        },
+        {
+          id: emptyCallMessageId,
+          conversationId: groupId,
+          senderId: memberId,
+          kind: "CALL",
+          callId: emptyCallId,
+          createdAt: tieTime,
+        },
+      ]);
+      await db.insert(messageTombstones).values({
+        id: tombstoneId,
+        conversationId: groupId,
+        senderId,
+        kind: "TEXT",
+        contentCategory: "MESSAGE",
+        createdAt: tieTime,
+        deletedAt: sql`'2026-02-03 04:05:06.000400+00'::timestamptz`,
+      });
+      await db.insert(messageAttachments).values([
+        ...["rich/a.png", "rich/b.png", "rich/c.png"].map((objectKey, index) => ({
+          messageId: richId,
+          kind: "IMAGE" as const,
+          bucket: "test-bucket",
+          objectKey,
+          fileName: `a${index}.png`,
+          mimeType: "image/png",
+          sizeBytes: 100 + index,
+        })),
+        ...["call/a.mp4", "call/b.mp4"].map((objectKey, index) => ({
+          messageId: richCallMessageId,
+          kind: "VIDEO" as const,
+          bucket: "test-bucket",
+          objectKey,
+          fileName: `v${index}.mp4`,
+          mimeType: "video/mp4",
+          sizeBytes: 200 + index,
+        })),
+      ]);
+      await db.insert(messageReactions).values([
+        { messageId: richId, userId: senderId, emoji: "👍" },
+        { messageId: richId, userId: memberId, emoji: "👍" },
+        { messageId: richId, userId: lateMemberId, emoji: "❤️" },
+        { messageId: richCallMessageId, userId: senderId, emoji: "🎉" },
+        { messageId: richCallMessageId, userId: memberId, emoji: "🔥" },
+      ]);
+
+      const firstPage = await messageRepo.findTimeline(groupId, memberId, undefined, 3);
+      expect(firstPage.items.map((message) => message.id)).toEqual([
+        newestTieId,
+        middleTieId,
+        oldestTieId,
+      ]);
+      expect(firstPage).toMatchObject({ hasMore: true, nextCursor: oldestTieId, authorized: true });
+      expect(firstPage.items[0]).toMatchObject({
+        id: richCallMessageId,
+        call: {
+          id: richCallId,
+          media: "VIDEO",
+          status: "COMPLETED",
+          durationSecs: 3,
+        },
+      });
+      expect(
+        firstPage.items[0]!.attachments!.map((attachment) => attachment.objectKey).sort(),
+      ).toEqual(["call/a.mp4", "call/b.mp4"]);
+      expect(firstPage.items[0]!.reactions).toHaveLength(2);
+      expect(firstPage.items[1]).toMatchObject({
+        id: emptyCallMessageId,
+        call: { id: emptyCallId, media: "VOICE", status: "MISSED", durationSecs: 0 },
+        attachments: [],
+        reactions: [],
+      });
+      expect(firstPage.items[2]).toMatchObject({
+        id: tombstoneId,
+        body: null,
+        attachments: [],
+        reactions: [],
+      });
+
+      const secondPage = await messageRepo.findTimeline(groupId, memberId, firstPage.nextCursor, 3);
+      expect(secondPage.items.map((message) => message.id)).toEqual([richId, plainId]);
+      expect(secondPage).toMatchObject({ hasMore: false, authorized: true });
+      expect(
+        secondPage.items[0]!.attachments!.map((attachment) => attachment.objectKey).sort(),
+      ).toEqual(["rich/a.png", "rich/b.png", "rich/c.png"]);
+      expect(secondPage.items[0]!.reactions).toHaveLength(3);
+      expect(secondPage.items[0]!.reactions!.map((reaction) => reaction.emoji).sort()).toEqual([
+        "❤️",
+        "👍",
+        "👍",
+      ]);
+      expect(secondPage.items[1]).toMatchObject({ attachments: [], reactions: [] });
+
+      const allItems = [...firstPage.items, ...secondPage.items];
+      expect(allItems).toHaveLength(5);
+      expect(new Set(allItems.map((message) => message.id)).size).toBe(5);
+      expect(allItems.map((message) => message.id)).toEqual([
+        newestTieId,
+        middleTieId,
+        oldestTieId,
+        richId,
+        plainId,
+      ]);
+    } finally {
+      await db.delete(conversations).where(eq(conversations.id, groupId));
+    }
+  });
+
   it("enforces microsecond boundaries and cursors for live messages and tombstones", async () => {
     const groupId = uuidv7();
     const ids = [uuidv7(), uuidv7(), uuidv7()].sort();
