@@ -12,6 +12,7 @@ import {
 import { STORY_MAX_CAPTION_LENGTH } from "../../src/domain/story/constants.js";
 import { MESSAGE_MAX_BODY_LENGTH } from "../../src/domain/message/constants.js";
 import { USER_AVATAR_MAX_BYTES } from "../../src/utils/cache/constants.js";
+import { REALTIME_EVENTS } from "../../src/domain/realtime/constants.js";
 
 describe("Core↔UI contract (issue #59)", () => {
   it("OTPs are exactly 6 digits", () => {
@@ -57,5 +58,26 @@ describe("Core↔UI contract (issue #59)", () => {
 
   it("message bodies are capped at 4000 code points", () => {
     expect(MESSAGE_MAX_BODY_LENGTH).toBe(4000);
+  });
+
+  it("backend realtime event names preserve the socket contract", () => {
+    expect(REALTIME_EVENTS).toMatchObject({
+      CONVERSATION_CREATED: "conversation:created",
+      CONVERSATION_UPDATED: "conversation:updated",
+      CONVERSATION_DISBANDED: "conversation:disbanded",
+      MEMBER_ADDED: "member:added",
+      MEMBER_REMOVED: "member:removed",
+      MEMBER_ROLE_CHANGED: "member:role-changed",
+      CALL_INCOMING: "call:incoming",
+      CALL_HISTORY_UPDATED: "call:history-updated",
+      CALL_TIMELINE_UPDATED: "call:timeline-updated",
+      CALL_ACCEPTED: "call:accepted",
+      CALL_REJECTED: "call:rejected",
+      CALL_CANCELLED: "call:cancelled",
+      CALL_MISSED: "call:missed",
+      CALL_ENDED: "call:ended",
+      CALL_USER_DISCONNECTED: "call:user-disconnected",
+      CALL_USER_RECONNECTED: "call:user-reconnected",
+    });
   });
 });

@@ -1,6 +1,7 @@
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { vmsg } from "../../../utils/validation.js";
-import { MESSAGE_MAX_BODY_LENGTH } from "../../message/constants.js";
+import { MESSAGE_MAX_BODY_LENGTH, OBJECT_KEY_MAX_BYTES } from "../../message/constants.js";
 import { isMessageBodyWithinLimit } from "../../message/body-length.js";
 import {
   ALLOWED_STORY_EMOJIS,
@@ -13,7 +14,11 @@ import {
 
 export const createStorySchema = z.object({
   kind: z.enum(["IMAGE", "VIDEO", "TEXT"]),
-  objectKey: z.string().min(1).max(1024).optional(),
+  objectKey: z
+    .string()
+    .min(1)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= OBJECT_KEY_MAX_BYTES)
+    .optional(),
   width: z.number().int().min(0).optional(),
   height: z.number().int().min(0).optional(),
   durationMs: z.number().int().min(0).max(STORY_MAX_DURATION_MS).optional(),

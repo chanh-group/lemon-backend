@@ -48,6 +48,22 @@ export const REALTIME_EVENTS = {
   FRIEND_REMOVED: "friend:removed",
   STORY_REACTION: "story:reaction",
   STORY_REACTION_REMOVED: "story:reaction:removed",
+  CONVERSATION_CREATED: "conversation:created",
+  CONVERSATION_UPDATED: "conversation:updated",
+  CONVERSATION_DISBANDED: "conversation:disbanded",
+  MEMBER_ADDED: "member:added",
+  MEMBER_REMOVED: "member:removed",
+  MEMBER_ROLE_CHANGED: "member:role-changed",
+  CALL_INCOMING: "call:incoming",
+  CALL_HISTORY_UPDATED: "call:history-updated",
+  CALL_TIMELINE_UPDATED: "call:timeline-updated",
+  CALL_ACCEPTED: "call:accepted",
+  CALL_REJECTED: "call:rejected",
+  CALL_CANCELLED: "call:cancelled",
+  CALL_MISSED: "call:missed",
+  CALL_ENDED: "call:ended",
+  CALL_USER_DISCONNECTED: "call:user-disconnected",
+  CALL_USER_RECONNECTED: "call:user-reconnected",
 } as const;
 
 // Error payloads emitted on the `error` event.

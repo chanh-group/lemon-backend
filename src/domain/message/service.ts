@@ -451,7 +451,7 @@ export class MessageService {
     return this.decorateTimeline(conversationId, userId, timeline);
   }
 
-  /** Cửa sổ tin nhắn quanh một tin: nửa mới hơn + anchor + nửa cũ hơn, thứ tự mới nhất trước. */
+  /** A window around an anchor message: newer half, anchor, then older half, newest first. */
   async getMessageWindow(
     userId: string,
     conversationId: string,

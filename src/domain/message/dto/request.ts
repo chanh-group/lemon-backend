@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { vmsg } from "../../../utils/validation.js";
 import {
@@ -6,12 +7,15 @@ import {
   MESSAGE_MAX_ATTACHMENTS,
   MESSAGE_MAX_BODY_LENGTH,
   MESSAGE_MIME_TYPE_MAX_LENGTH,
-  MESSAGE_OBJECT_KEY_MAX_LENGTH,
+  OBJECT_KEY_MAX_BYTES,
 } from "../constants.js";
 import { isMessageBodyWithinLimit } from "../body-length.js";
 
 export const messageAttachmentInputSchema = z.object({
-  objectKey: z.string().min(1).max(MESSAGE_OBJECT_KEY_MAX_LENGTH),
+  objectKey: z
+    .string()
+    .min(1)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= OBJECT_KEY_MAX_BYTES),
   fileName: z.string().min(1).max(MESSAGE_FILE_NAME_MAX_LENGTH),
   mimeType: z.string().min(1).max(MESSAGE_MIME_TYPE_MAX_LENGTH),
   sizeBytes: z.number().int().min(1),

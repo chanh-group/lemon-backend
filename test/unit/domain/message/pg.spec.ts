@@ -1306,7 +1306,8 @@ describe("MessagePgRepository.hideForUser", () => {
       .mockResolvedValueOnce([{ id: conversationId }])
       .mockResolvedValueOnce([
         { historyBoundaryMessageId: boundaryId, historyBoundaryCreatedAt: joinedAt, joinedAt },
-      ]);
+      ])
+      .mockResolvedValueOnce([{ conversationId }]);
     txExecuteMock.mockResolvedValueOnce({ rows: [] });
     const repo = new MessagePgRepository(db);
 
@@ -1317,6 +1318,32 @@ describe("MessagePgRepository.hideForUser", () => {
     expect(eligible.sql).toContain("ROW(record.created_at, record.id) >");
     expect(eligible.params).toContain(messageId);
     expect(eligible.params).toContain(boundaryId);
+  });
+
+  it("re-resolves a live message to its tombstone after acquiring the conversation lock", async () => {
+    const { db, txSelect, txExecuteMock } = makeDb();
+    txSelect.limitMock
+      .mockResolvedValueOnce([{ conversationId }])
+      .mockResolvedValueOnce([{ id: conversationId }])
+      .mockResolvedValueOnce([
+        {
+          historyBoundaryMessageId: null,
+          historyBoundaryCreatedAt: null,
+          historyBoundaryWasEmpty: true,
+          joinedAt,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ conversationId }]);
+    txExecuteMock.mockResolvedValueOnce({ rows: [{ id: messageId }] });
+    const repo = new MessagePgRepository(db);
+
+    await repo.hideForUser(messageId, senderId);
+
+    const eligibility = render(txExecuteMock.mock.calls[0][0]);
+    expect(eligibility.sql).toContain("FROM message_tombstones record");
+    expect(eligibility.sql).toContain("FOR SHARE");
+    expect(eligibility.sql).toContain("$7::uuid IS NULL AND $8 = true");
   });
 
   it("hides the message and bumps the unread revision on the first hide", async () => {
@@ -1341,7 +1368,8 @@ describe("MessagePgRepository.hideForUser", () => {
           historyBoundaryWasEmpty: false,
           joinedAt,
         },
-      ]);
+      ])
+      .mockResolvedValueOnce([{ conversationId }]);
     txExecuteMock.mockResolvedValueOnce({ rows: [{ id: messageId }] });
     returningMock.mockResolvedValueOnce([{ messageId }]);
     const repo = new MessagePgRepository(db);
@@ -1357,8 +1385,11 @@ describe("MessagePgRepository.hideForUser", () => {
     expect(render(updateWhereMock.mock.calls[0][0]).params).toEqual([conversationId]);
     const eligible = render(txExecuteMock.mock.calls[0][0]);
     expect(eligible.sql).toContain("record.created_at >");
-    expect(eligible.sql).not.toContain("ROW(");
-    expect(eligible.params).toEqual([messageId, conversationId, joinedAt]);
+    expect(eligible.sql).toContain("ROW(record.created_at, record.id) > ROW(");
+    expect(eligible.sql).toContain("FOR SHARE");
+    expect(eligible.params).toEqual(
+      expect.arrayContaining([messageId, conversationId, false, joinedAt]),
+    );
   });
 
   it("is idempotent and skips the unread bump when the message is already hidden", async () => {
@@ -1373,7 +1404,8 @@ describe("MessagePgRepository.hideForUser", () => {
           historyBoundaryWasEmpty: false,
           joinedAt,
         },
-      ]);
+      ])
+      .mockResolvedValueOnce([{ conversationId }]);
     txExecuteMock.mockResolvedValueOnce({ rows: [{ id: messageId }] });
     returningMock.mockResolvedValueOnce([]);
     const repo = new MessagePgRepository(db);

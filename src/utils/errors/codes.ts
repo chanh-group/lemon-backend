@@ -1,3 +1,4 @@
+// These values are serialized to API/socket clients; changing one is a wire-contract change.
 export const ERROR_CODES = {
   UNAUTHORIZED: "UNAUTHORIZED",
   FORBIDDEN: "FORBIDDEN",

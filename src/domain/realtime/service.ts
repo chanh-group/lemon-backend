@@ -380,7 +380,7 @@ export class RealtimeService {
   emitCallIncoming(calleeId: string, payload: CallIncomingPayload): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(userRoom(calleeId)).emit("call:incoming", payload);
+      this.gateway.server.to(userRoom(calleeId)).emit(REALTIME_EVENTS.CALL_INCOMING, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:incoming to user ${calleeId}: ${String(err)}`);
     }
@@ -393,7 +393,7 @@ export class RealtimeService {
       this.gateway.server
         .to(userRoom(callerId))
         .to(userRoom(calleeId))
-        .emit("call:history-updated", { callId });
+        .emit(REALTIME_EVENTS.CALL_HISTORY_UPDATED, { callId });
     } catch (err) {
       logger.warn(`Failed to emit call:history-updated for call ${callId}: ${String(err)}`);
     }
@@ -411,7 +411,7 @@ export class RealtimeService {
       this.gateway.server
         .to(userRoom(callerId))
         .to(userRoom(calleeId))
-        .emit("call:timeline-updated", { conversationId, callId });
+        .emit(REALTIME_EVENTS.CALL_TIMELINE_UPDATED, { conversationId, callId });
     } catch (err) {
       logger.warn(`Failed to emit call:timeline-updated for call ${callId}: ${String(err)}`);
     }
@@ -423,7 +423,7 @@ export class RealtimeService {
   emitCallAccepted(callId: string, payload: CallAcceptedPayload): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(callRoom(callId)).emit("call:accepted", payload);
+      this.gateway.server.to(callRoom(callId)).emit(REALTIME_EVENTS.CALL_ACCEPTED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:accepted for call ${callId}: ${String(err)}`);
     }
@@ -435,7 +435,7 @@ export class RealtimeService {
   emitCallRejected(callerId: string, payload: CallRejectedPayload): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(userRoom(callerId)).emit("call:rejected", payload);
+      this.gateway.server.to(userRoom(callerId)).emit(REALTIME_EVENTS.CALL_REJECTED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:rejected to user ${callerId}: ${String(err)}`);
     }
@@ -447,7 +447,7 @@ export class RealtimeService {
   emitCallCancelled(calleeId: string, payload: CallCancelledPayload): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(userRoom(calleeId)).emit("call:cancelled", payload);
+      this.gateway.server.to(userRoom(calleeId)).emit(REALTIME_EVENTS.CALL_CANCELLED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:cancelled to user ${calleeId}: ${String(err)}`);
     }
@@ -459,7 +459,7 @@ export class RealtimeService {
   emitCallMissed(calleeId: string, payload: CallMissedPayload): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(userRoom(calleeId)).emit("call:missed", payload);
+      this.gateway.server.to(userRoom(calleeId)).emit(REALTIME_EVENTS.CALL_MISSED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:missed to user ${calleeId}: ${String(err)}`);
     }
@@ -481,7 +481,7 @@ export class RealtimeService {
         .to(callRoom(callId))
         .to(userRoom(callerId))
         .to(userRoom(calleeId))
-        .emit("call:ended", payload);
+        .emit(REALTIME_EVENTS.CALL_ENDED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:ended for call ${callId}: ${String(err)}`);
     }
@@ -493,7 +493,9 @@ export class RealtimeService {
   emitCallUserDisconnected(callId: string, payload: { callId: string; userId: string }): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(callRoom(callId)).emit("call:user-disconnected", payload);
+      this.gateway.server
+        .to(callRoom(callId))
+        .emit(REALTIME_EVENTS.CALL_USER_DISCONNECTED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:user-disconnected for call ${callId}: ${String(err)}`);
     }
@@ -505,7 +507,7 @@ export class RealtimeService {
   emitCallUserReconnected(callId: string, payload: { callId: string; userId: string }): void {
     if (!this.gateway?.server) return;
     try {
-      this.gateway.server.to(callRoom(callId)).emit("call:user-reconnected", payload);
+      this.gateway.server.to(callRoom(callId)).emit(REALTIME_EVENTS.CALL_USER_RECONNECTED, payload);
     } catch (err) {
       logger.warn(`Failed to emit call:user-reconnected for call ${callId}: ${String(err)}`);
     }

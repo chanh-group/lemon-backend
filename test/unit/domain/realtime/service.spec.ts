@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { RealtimeService } from "../../../../src/domain/realtime/service.js";
+import { REALTIME_EVENTS } from "../../../../src/domain/realtime/constants.js";
 import { callRoom, convRoom, userRoom } from "../../../../src/domain/realtime/rooms.js";
 import type { ChatGateway } from "../../../../src/domain/realtime/gateway.js";
 import type { MessageResponse } from "../../../../src/domain/message/dto/response.js";
@@ -309,7 +310,7 @@ describe("RealtimeService", () => {
   describe("Call emission methods", () => {
     it("emits call events to rooms safely", () => {
       const emit = vi.fn();
-      const to = vi.fn().mockReturnValue({ emit });
+      const to = vi.fn().mockReturnValue({ emit, to: vi.fn().mockReturnThis() });
       const service = createService(to);
 
       service.emitCallIncoming("u2", {
@@ -319,7 +320,16 @@ describe("RealtimeService", () => {
         media: "VIDEO",
       });
       expect(to).toHaveBeenCalledWith(userRoom("u2"));
-      expect(emit).toHaveBeenCalledWith("call:incoming", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_INCOMING, expect.any(Object));
+
+      service.emitCallHistoryUpdated("call-1", "u1", "u2");
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_HISTORY_UPDATED, { callId: "call-1" });
+
+      service.emitCallTimelineUpdated("conv-1", "call-1", "u1", "u2");
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_TIMELINE_UPDATED, {
+        conversationId: "conv-1",
+        callId: "call-1",
+      });
 
       service.emitCallAccepted("call-1", {
         callId: "call-1",
@@ -327,7 +337,7 @@ describe("RealtimeService", () => {
         answeredAt: new Date(),
       });
       expect(to).toHaveBeenCalledWith(callRoom("call-1"));
-      expect(emit).toHaveBeenCalledWith("call:accepted", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_ACCEPTED, expect.any(Object));
 
       service.emitCallRejected("u1", {
         callId: "call-1",
@@ -335,14 +345,14 @@ describe("RealtimeService", () => {
         reason: "BUSY",
       });
       expect(to).toHaveBeenCalledWith(userRoom("u1"));
-      expect(emit).toHaveBeenCalledWith("call:rejected", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_REJECTED, expect.any(Object));
 
       service.emitCallCancelled("u2", {
         callId: "call-1",
         cancelledBy: "u1",
       });
       expect(to).toHaveBeenCalledWith(userRoom("u2"));
-      expect(emit).toHaveBeenCalledWith("call:cancelled", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_CANCELLED, expect.any(Object));
 
       service.emitCallMissed("u2", {
         callId: "call-1",
@@ -351,7 +361,7 @@ describe("RealtimeService", () => {
         reason: "MISSED_TIMEOUT",
       });
       expect(to).toHaveBeenCalledWith(userRoom("u2"));
-      expect(emit).toHaveBeenCalledWith("call:missed", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_MISSED, expect.any(Object));
 
       service.emitCallEnded("call-1", "u1", "u2", {
         callId: "call-1",
@@ -362,14 +372,15 @@ describe("RealtimeService", () => {
       expect(to).toHaveBeenCalledWith(callRoom("call-1"));
       expect(to).toHaveBeenCalledWith(userRoom("u1"));
       expect(to).toHaveBeenCalledWith(userRoom("u2"));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_ENDED, expect.any(Object));
 
       service.emitCallUserDisconnected("call-1", { callId: "call-1", userId: "u1" });
       expect(to).toHaveBeenCalledWith(callRoom("call-1"));
-      expect(emit).toHaveBeenCalledWith("call:user-disconnected", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_USER_DISCONNECTED, expect.any(Object));
 
       service.emitCallUserReconnected("call-1", { callId: "call-1", userId: "u1" });
       expect(to).toHaveBeenCalledWith(callRoom("call-1"));
-      expect(emit).toHaveBeenCalledWith("call:user-reconnected", expect.any(Object));
+      expect(emit).toHaveBeenCalledWith(REALTIME_EVENTS.CALL_USER_RECONNECTED, expect.any(Object));
     });
   });
 });

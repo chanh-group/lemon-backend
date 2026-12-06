@@ -16,14 +16,25 @@ export function messageVisibleToParticipant(
     createdAt: sql`${messages.createdAt}`,
     id: sql`${messages.id}`,
   },
+  boundary: {
+    messageId: SQL;
+    createdAt: SQL;
+    wasEmpty: SQL;
+    joinedAt: SQL;
+  } = {
+    messageId: sql`${conversationParticipants.historyBoundaryMessageId}`,
+    createdAt: sql`${conversationParticipants.historyBoundaryCreatedAt}`,
+    wasEmpty: sql`${conversationParticipants.historyBoundaryWasEmpty}`,
+    joinedAt: sql`${conversationParticipants.joinedAt}`,
+  },
 ): SQL {
   return sql`(
-    (${conversationParticipants.historyBoundaryMessageId} IS NOT NULL
-      AND ${conversationParticipants.historyBoundaryCreatedAt} IS NOT NULL
+    (${boundary.messageId} IS NOT NULL
+      AND ${boundary.createdAt} IS NOT NULL
       AND ${conversationFilter}
-      AND ROW(${row.createdAt}, ${row.id}) > ROW(${conversationParticipants.historyBoundaryCreatedAt}, ${conversationParticipants.historyBoundaryMessageId}))
-    OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = true)
-    OR (${conversationParticipants.historyBoundaryMessageId} IS NULL AND ${conversationParticipants.historyBoundaryWasEmpty} = false AND ${row.createdAt} > ${conversationParticipants.joinedAt})
+      AND ROW(${row.createdAt}, ${row.id}) > ROW(${boundary.createdAt}, ${boundary.messageId}))
+    OR (${boundary.messageId} IS NULL AND ${boundary.wasEmpty} = true)
+    OR (${boundary.messageId} IS NULL AND ${boundary.wasEmpty} = false AND ${row.createdAt} > ${boundary.joinedAt})
   )`;
 }
 

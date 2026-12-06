@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   editMessageSchema,
+  messageAttachmentInputSchema,
   reactMessageSchema,
   sendMessageSchema,
 } from "../../../../src/domain/message/dto/request.js";
@@ -19,6 +20,33 @@ function messagesFor(schema: z.ZodType, input: unknown, path?: string): string[]
 const validClientMsgId = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b";
 
 describe("Message DTOs", () => {
+  describe("messageAttachmentInputSchema", () => {
+    const attachment = {
+      objectKey: "a",
+      fileName: "file.bin",
+      mimeType: "application/octet-stream",
+      sizeBytes: 1,
+    };
+
+    it("accepts S3 object keys up to 1024 UTF-8 bytes and rejects larger keys", () => {
+      expect(
+        messageAttachmentInputSchema.safeParse({ ...attachment, objectKey: "a".repeat(1024) })
+          .success,
+      ).toBe(true);
+      expect(
+        messageAttachmentInputSchema.safeParse({ ...attachment, objectKey: "a".repeat(1025) })
+          .success,
+      ).toBe(false);
+      expect(
+        messageAttachmentInputSchema.safeParse({ ...attachment, objectKey: "😀".repeat(256) })
+          .success,
+      ).toBe(true);
+      expect(
+        messageAttachmentInputSchema.safeParse({ ...attachment, objectKey: "😀".repeat(257) })
+          .success,
+      ).toBe(false);
+    });
+  });
   describe("sendMessageSchema", () => {
     it("accepts a valid TEXT message", () => {
       const result = sendMessageSchema.safeParse({

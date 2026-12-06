@@ -8,7 +8,8 @@ export const MESSAGE_MAX_BODY_LENGTH = 4000;
 /** Truncated body stored in conversation previews (DB `left(m.body, …)` and app-side slice). */
 export const MESSAGE_PREVIEW_LENGTH = 80;
 export const MESSAGE_MAX_ATTACHMENTS = 10;
-export const MESSAGE_OBJECT_KEY_MAX_LENGTH = 512;
+/** S3 object-key limit (UTF-8 bytes), shared by message attachments and story media. */
+export const OBJECT_KEY_MAX_BYTES = 1024;
 export const MESSAGE_FILE_NAME_MAX_LENGTH = 255;
 export const MESSAGE_MIME_TYPE_MAX_LENGTH = 255;
 export const ATTACHMENT_URL_TTL_SECS = 86400;

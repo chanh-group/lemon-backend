@@ -5,8 +5,25 @@ import {
   replyStorySchema,
 } from "../../../../src/domain/story/dto/request.js";
 import { STORY_MAX_DURATION_MS } from "../../../../src/domain/story/constants.js";
+import { OBJECT_KEY_MAX_BYTES } from "../../../../src/domain/message/constants.js";
 
 describe("createStorySchema", () => {
+  it("accepts S3 object keys up to 1024 UTF-8 bytes and rejects larger keys", () => {
+    const prefix = "stories/user-1/";
+    const padding = "a".repeat(OBJECT_KEY_MAX_BYTES - prefix.length);
+    expect(
+      createStorySchema.safeParse({ kind: "IMAGE", objectKey: prefix + padding }).success,
+    ).toBe(true);
+    expect(
+      createStorySchema.safeParse({ kind: "IMAGE", objectKey: prefix + padding + "a" }).success,
+    ).toBe(false);
+    expect(
+      createStorySchema.safeParse({ kind: "IMAGE", objectKey: "😀".repeat(256) }).success,
+    ).toBe(true);
+    expect(
+      createStorySchema.safeParse({ kind: "IMAGE", objectKey: "😀".repeat(257) }).success,
+    ).toBe(false);
+  });
   it("accepts a valid IMAGE payload", () => {
     const result = createStorySchema.safeParse({
       kind: "IMAGE",

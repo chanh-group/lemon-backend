@@ -1,20 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { v7 as uuidv7 } from "uuid";
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  inArray,
-  isNull,
-  lt,
-  ne,
-  notExists,
-  or,
-  sql,
-  type SQL,
-} from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
@@ -36,11 +23,13 @@ import type {
 import { avatarCleanupJobs, conversationParticipants, conversations } from "./schema.js";
 import { messageNotHiddenForViewer, messageVisibleToParticipant } from "./visibility.js";
 import { canonicalPair, toCursorPage } from "../shared.js";
+import { GROUP_MAX_MEMBERS } from "./constants.js";
 import {
-  AVATAR_CLEANUP_ERROR_MAX_LENGTH,
-  AVATAR_CLEANUP_MAX_ATTEMPTS,
-  GROUP_MAX_MEMBERS,
-} from "./constants.js";
+  completeAvatarCleanupJobs as completeAvatarCleanupJobsInDb,
+  failAvatarCleanupJobs as failAvatarCleanupJobsInDb,
+  findPendingAvatarCleanupJobs as findPendingAvatarCleanupJobsInDb,
+  getGroupAvatarUrls as getGroupAvatarUrlsFromDb,
+} from "./avatar-cleanup.pg.js";
 import { groupAvatarObjectKeyFromUrl } from "../../utils/storage/avatar.js";
 
 const partnerParticipants = alias(conversationParticipants, "partner_participants");
@@ -1653,64 +1642,20 @@ export class ConversationPgRepository implements ConversationRepository {
   ): Promise<
     Array<{ id: string; conversationId: string | null; objectKey: string; attempts: number }>
   > {
-    return this.db
-      .select({
-        id: avatarCleanupJobs.id,
-        conversationId: avatarCleanupJobs.conversationId,
-        objectKey: avatarCleanupJobs.objectKey,
-        attempts: avatarCleanupJobs.attempts,
-      })
-      .from(avatarCleanupJobs)
-      .where(
-        and(
-          eq(avatarCleanupJobs.status, "PENDING"),
-          lt(avatarCleanupJobs.attempts, AVATAR_CLEANUP_MAX_ATTEMPTS),
-        ),
-      )
-      .limit(limit);
+    return findPendingAvatarCleanupJobsInDb(this.db, limit);
   }
 
   async getGroupAvatarUrls(conversationIds: string[]): Promise<Map<string, string | null>> {
-    if (conversationIds.length === 0) return new Map();
-    const rows = await this.db
-      .select({ id: conversations.id, avatarUrl: conversations.avatarUrl })
-      .from(conversations)
-      .where(
-        and(
-          inArray(conversations.id, conversationIds),
-          eq(conversations.kind, "GROUP"),
-          isNull(conversations.deletedAt),
-        ),
-      );
-    return new Map(rows.map((row) => [row.id, row.avatarUrl]));
+    return getGroupAvatarUrlsFromDb(this.db, conversationIds);
   }
 
   async completeAvatarCleanupJobs(ids: string[]): Promise<number> {
-    if (ids.length === 0) return 0;
-    const res = await this.db.delete(avatarCleanupJobs).where(inArray(avatarCleanupJobs.id, ids));
-    return (res as unknown as { rowCount?: number }).rowCount ?? ids.length;
+    return completeAvatarCleanupJobsInDb(this.db, ids);
   }
 
   async failAvatarCleanupJobs(
     entries: Array<{ id: string; attempts: number; error: string }>,
   ): Promise<void> {
-    if (entries.length === 0) return;
-    const values = sql.join(
-      entries.map((entry) => {
-        const nextAttempts = entry.attempts + 1;
-        const status = nextAttempts >= AVATAR_CLEANUP_MAX_ATTEMPTS ? "FAILED" : "PENDING";
-        return sql`(${entry.id}, ${nextAttempts}, ${entry.error.slice(0, AVATAR_CLEANUP_ERROR_MAX_LENGTH)}, ${status}::avatar_cleanup_status)`;
-      }),
-      sql`, `,
-    );
-    await this.db.execute(sql`
-      UPDATE avatar_cleanup_jobs AS job
-      SET attempts = measured.attempts,
-          status = measured.status,
-          last_error = measured.error,
-          updated_at = now()
-      FROM (VALUES ${values}) AS measured(id, attempts, error, status)
-      WHERE job.id = measured.id::uuid
-    `);
+    return failAvatarCleanupJobsInDb(this.db, entries);
   }
 }
