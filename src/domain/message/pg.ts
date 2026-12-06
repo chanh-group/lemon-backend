@@ -602,64 +602,106 @@ export class MessagePgRepository implements MessageRepository {
       const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
       if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
       const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
-      const attachmentRows = await tx
-        .select({
-          id: messageAttachments.id,
-          messageId: messageAttachments.messageId,
-          kind: messageAttachments.kind,
-          objectKey: messageAttachments.objectKey,
-          fileName: messageAttachments.fileName,
-          mimeType: messageAttachments.mimeType,
-          sizeBytes: messageAttachments.sizeBytes,
-          width: messageAttachments.width,
-          height: messageAttachments.height,
-          durationMs: messageAttachments.durationMs,
-        })
-        .from(messageAttachments)
-        .where(inArray(messageAttachments.messageId, messageIds));
-      const reactionRows = await tx
-        .select({
-          messageId: messageReactions.messageId,
-          userId: messageReactions.userId,
-          emoji: messageReactions.emoji,
-        })
-        .from(messageReactions)
-        .where(inArray(messageReactions.messageId, messageIds));
-      const callRows =
-        callIds.length > 0
-          ? await tx
-              .select({
-                id: calls.id,
-                conversationId: calls.conversationId,
-                callerId: calls.callerId,
-                calleeId: calls.calleeId,
-                media: calls.media,
-                status: calls.status,
-                startedAt: calls.startedAt,
-                answeredAt: calls.answeredAt,
-                endedAt: calls.endedAt,
-                endReason: calls.endReason,
-                durationSecs: calls.durationSecs,
-              })
-              .from(calls)
-              .where(inArray(calls.id, callIds))
-          : [];
+      const details = await tx.execute<{
+        detail_type: "attachment" | "reaction" | "call";
+        message_id: string;
+        id: string | null;
+        kind: string | null;
+        object_key: string | null;
+        file_name: string | null;
+        mime_type: string | null;
+        size_bytes: number | string | null;
+        width: number | null;
+        height: number | null;
+        duration_ms: number | null;
+        user_id: string | null;
+        emoji: string | null;
+        conversation_id: string | null;
+        caller_id: string | null;
+        callee_id: string | null;
+        media: string | null;
+        status: string | null;
+        started_at: Date | string | null;
+        answered_at: Date | string | null;
+        ended_at: Date | string | null;
+        end_reason: string | null;
+        duration_secs: number | null;
+      }>(sql`
+        SELECT 'attachment'::text AS detail_type, message_attachments.message_id, message_attachments.id,
+          message_attachments.kind::text AS kind, message_attachments.object_key,
+          message_attachments.file_name, message_attachments.mime_type,
+          message_attachments.size_bytes, message_attachments.width,
+          message_attachments.height, message_attachments.duration_ms,
+          NULL::uuid AS user_id, NULL::text AS emoji,
+          NULL::uuid AS conversation_id, NULL::uuid AS caller_id, NULL::uuid AS callee_id,
+          NULL::text AS media, NULL::text AS status,
+          NULL::timestamptz AS started_at, NULL::timestamptz AS answered_at,
+          NULL::timestamptz AS ended_at, NULL::text AS end_reason, NULL::integer AS duration_secs
+        FROM message_attachments
+        WHERE ${inArray(messageAttachments.messageId, messageIds)}
+        UNION ALL
+        SELECT 'reaction'::text, message_reactions.message_id, NULL::uuid,
+          NULL::text, NULL::text, NULL::text, NULL::text,
+          NULL::bigint, NULL::integer, NULL::integer, NULL::integer,
+          message_reactions.user_id, message_reactions.emoji,
+          NULL::uuid, NULL::uuid, NULL::uuid, NULL::text, NULL::text,
+          NULL::timestamptz, NULL::timestamptz, NULL::timestamptz, NULL::text, NULL::integer
+        FROM message_reactions
+        WHERE ${inArray(messageReactions.messageId, messageIds)}
+        UNION ALL
+        SELECT 'call'::text, calls.id, calls.id,
+          NULL::text, NULL::text, NULL::text, NULL::text,
+          NULL::bigint, NULL::integer, NULL::integer, NULL::integer,
+          NULL::uuid, NULL::text,
+          calls.conversation_id, calls.caller_id, calls.callee_id,
+          calls.media::text, calls.status::text, calls.started_at,
+          calls.answered_at, calls.ended_at, calls.end_reason, calls.duration_secs
+        FROM calls
+        WHERE ${inArray(calls.id, callIds)}
+      `);
 
       const attachmentsByMessageId = new Map<string, AttachmentResponseSource[]>();
-      for (const att of attachmentRows) {
-        const list = attachmentsByMessageId.get(att.messageId) ?? [];
-        list.push(att);
-        attachmentsByMessageId.set(att.messageId, list);
-      }
-
       const reactionsByMessageId = new Map<string, ReactionResponseSource[]>();
-      for (const r of reactionRows) {
-        const list = reactionsByMessageId.get(r.messageId) ?? [];
-        list.push(r);
-        reactionsByMessageId.set(r.messageId, list);
+      const callsById = new Map<
+        string,
+        NonNullable<MessageWithAttachments["call"]> & { conversationId: string }
+      >();
+      for (const row of details.rows) {
+        if (row.detail_type === "attachment") {
+          const list = attachmentsByMessageId.get(row.message_id) ?? [];
+          list.push({
+            id: row.id!,
+            messageId: row.message_id,
+            kind: row.kind as AttachmentResponseSource["kind"],
+            objectKey: row.object_key!,
+            fileName: row.file_name!,
+            mimeType: row.mime_type!,
+            sizeBytes: Number(row.size_bytes),
+            width: row.width,
+            height: row.height,
+            durationMs: row.duration_ms,
+          });
+          attachmentsByMessageId.set(row.message_id, list);
+        } else if (row.detail_type === "reaction") {
+          const list = reactionsByMessageId.get(row.message_id) ?? [];
+          list.push({ messageId: row.message_id, userId: row.user_id!, emoji: row.emoji! });
+          reactionsByMessageId.set(row.message_id, list);
+        } else {
+          callsById.set(row.id!, {
+            id: row.id!,
+            conversationId: row.conversation_id!,
+            callerId: row.caller_id!,
+            calleeId: row.callee_id!,
+            media: row.media as NonNullable<MessageWithAttachments["call"]>["media"],
+            status: row.status as NonNullable<MessageWithAttachments["call"]>["status"],
+            startedAt: new Date(row.started_at!),
+            answeredAt: row.answered_at ? new Date(row.answered_at) : null,
+            endedAt: row.ended_at ? new Date(row.ended_at) : null,
+            endReason: row.end_reason,
+            durationSecs: row.duration_secs,
+          });
+        }
       }
-
-      const callsById = new Map(callRows.map((call) => [call.id, call]));
       const itemsWithAttachments = items.map((m) => ({
         ...m,
         attachments: attachmentsByMessageId.get(m.id) ?? [],
