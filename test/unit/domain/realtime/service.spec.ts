@@ -308,6 +308,23 @@ describe("RealtimeService", () => {
   });
 
   describe("Call emission methods", () => {
+    it("notifies only the owner's other sockets when call history is hidden", () => {
+      const emit = vi.fn();
+      const except = vi.fn().mockReturnValue({ emit });
+      const to = vi.fn().mockReturnValue({ emit, except });
+      const service = createService(to);
+
+      service.emitPrivateCallHistoryUpdated("owner", "call-1", "source-tab");
+      service.emitPrivateCallHistoryUpdated("owner", undefined, "user:owner");
+
+      expect(to.mock.calls).toEqual([[userRoom("owner")], [userRoom("owner")]]);
+      expect(except).toHaveBeenCalledExactlyOnceWith("source-tab");
+      expect(emit.mock.calls).toEqual([
+        [REALTIME_EVENTS.CALL_HISTORY_UPDATED, { callId: "call-1" }],
+        [REALTIME_EVENTS.CALL_HISTORY_UPDATED, {}],
+      ]);
+    });
+
     it("emits call events to rooms safely", () => {
       const emit = vi.fn();
       const to = vi.fn().mockReturnValue({ emit, to: vi.fn().mockReturnThis() });

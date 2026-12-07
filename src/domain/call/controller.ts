@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
@@ -84,14 +85,22 @@ export class CallController {
 
   @Delete("history")
   @HttpCode(HttpStatus.NO_CONTENT)
-  async clearCallHistory(@Req() req: { user?: unknown }) {
-    await this.service.clearCallHistory(getAuthUser(req).id);
+  async clearCallHistory(
+    @Req() req: { user?: unknown },
+    @Headers("x-call-history-socket-id") socketId?: string,
+  ) {
+    const { id } = getAuthUser(req);
+    await this.service.clearCallHistory(id, socketId);
   }
 
   @Delete(":id/history")
   @HttpCode(HttpStatus.NO_CONTENT)
-  async hideCallHistory(@Req() req: { user?: unknown }, @Param("id", ParseUUIDPipe) id: string) {
-    await this.service.hideCallHistory(getAuthUser(req).id, id);
+  async hideCallHistory(
+    @Req() req: { user?: unknown },
+    @Param("id", ParseUUIDPipe) id: string,
+    @Headers("x-call-history-socket-id") socketId?: string,
+  ) {
+    await this.service.hideCallHistory(getAuthUser(req).id, id, socketId);
   }
 
   @Post(":id/accept")

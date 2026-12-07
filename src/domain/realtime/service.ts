@@ -399,6 +399,21 @@ export class RealtimeService {
     }
   }
 
+  emitPrivateCallHistoryUpdated(userId: string, callId?: string, originSocketId?: string): void {
+    if (!this.gateway?.server) return;
+    try {
+      const audience = this.gateway.server.to(userRoom(userId));
+      // Socket.IO IDs are distinct from the named user/conversation rooms.
+      const recipients =
+        originSocketId && /^[\w-]{1,64}$/.test(originSocketId)
+          ? audience.except(originSocketId)
+          : audience;
+      recipients.emit(REALTIME_EVENTS.CALL_HISTORY_UPDATED, callId ? { callId } : {});
+    } catch (err) {
+      logger.warn(`Failed to emit private call history update for user ${userId}: ${String(err)}`);
+    }
+  }
+
   /** A terminal call has a persisted timeline marker; refetch after commit. */
   emitCallTimelineUpdated(
     conversationId: string,

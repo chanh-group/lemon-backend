@@ -82,15 +82,16 @@ export class CallPgRepository implements CallRepository {
     return Boolean(historyHidden);
   }
 
-  async hideHistoryForUser(callId: string, userId: string): Promise<void> {
-    await this.db
+  async hideHistoryForUser(callId: string, userId: string): Promise<boolean> {
+    const result = await this.db
       .insert(callHistoryHiddenForUsers)
       .values({ callId, userId })
       .onConflictDoNothing();
+    return (result.rowCount ?? 0) > 0;
   }
 
-  async hideAllHistoryForUser(userId: string): Promise<void> {
-    await this.db
+  async hideAllHistoryForUser(userId: string): Promise<boolean> {
+    const result = await this.db
       .insert(callHistoryHiddenForUsers)
       .select(
         this.db
@@ -108,6 +109,7 @@ export class CallPgRepository implements CallRepository {
           ),
       )
       .onConflictDoNothing();
+    return (result.rowCount ?? 0) > 0;
   }
 
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {

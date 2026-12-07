@@ -209,12 +209,12 @@ describe("CallController", () => {
 
   it("DELETE /calls/:id/history hides one call for the authenticated user", async () => {
     await request(server).delete(`/calls/${mockCallId}/history`).expect(204);
-    expect(hideCallHistoryMock).toHaveBeenCalledWith(mockUserId, mockCallId);
+    expect(hideCallHistoryMock).toHaveBeenCalledWith(mockUserId, mockCallId, undefined);
   });
 
   it("DELETE /calls/history clears the authenticated user's history", async () => {
     await request(server).delete("/calls/history").expect(204);
-    expect(clearCallHistoryMock).toHaveBeenCalledExactlyOnceWith(mockUserId);
+    expect(clearCallHistoryMock).toHaveBeenCalledExactlyOnceWith(mockUserId, undefined);
   });
 
   it("POST /calls/:id/accept accepts a call", async () => {
