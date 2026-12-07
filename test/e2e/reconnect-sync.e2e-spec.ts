@@ -4,7 +4,13 @@ import { Pool } from "pg";
 import { v7 as uuid } from "uuid";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as schema from "../../src/configs/schema.js";
-import { conversationParticipants, conversations } from "../../src/domain/conversation/schema.js";
+import { failAvatarCleanupJobs } from "../../src/domain/conversation/avatar-cleanup.pg.js";
+import { AVATAR_CLEANUP_MAX_ATTEMPTS } from "../../src/domain/conversation/constants.js";
+import {
+  avatarCleanupJobs,
+  conversationParticipants,
+  conversations,
+} from "../../src/domain/conversation/schema.js";
 import { MessagePgRepository } from "../../src/domain/message/pg.js";
 import { users } from "../../src/domain/user/schema.js";
 
@@ -46,6 +52,7 @@ describe.skipIf(!localTestDatabase)("reconnect changes on PostgreSQL", () => {
   });
 
   afterAll(async () => {
+    await db.delete(avatarCleanupJobs).where(eq(avatarCleanupJobs.conversationId, conversationId));
     await db.delete(conversations).where(eq(conversations.id, conversationId));
     await db.delete(users).where(inArray(users.id, usersInTest));
     await pool.end();
@@ -173,5 +180,42 @@ describe.skipIf(!localTestDatabase)("reconnect changes on PostgreSQL", () => {
       rest.syncCursor,
     );
     expect(rejoined).toMatchObject({ items: [], resetRequired: true });
+  });
+
+  it("records retries and stops an exhausted avatar cleanup job", async () => {
+    const pending = uuid();
+    const exhausted = uuid();
+    await db.insert(avatarCleanupJobs).values([
+      { id: pending, conversationId, objectKey: `fixture/${pending}` },
+      {
+        id: exhausted,
+        conversationId,
+        objectKey: `fixture/${exhausted}`,
+        attempts: AVATAR_CLEANUP_MAX_ATTEMPTS - 1,
+      },
+    ]);
+    await failAvatarCleanupJobs(db, [
+      { id: pending, attempts: 0, error: "Storage unavailable" },
+      { id: exhausted, attempts: AVATAR_CLEANUP_MAX_ATTEMPTS - 1, error: "Storage unavailable" },
+    ]);
+    const rows = await db
+      .select()
+      .from(avatarCleanupJobs)
+      .where(inArray(avatarCleanupJobs.id, [pending, exhausted]));
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: pending,
+          attempts: 1,
+          status: "PENDING",
+          lastError: "Storage unavailable",
+        }),
+        expect.objectContaining({
+          id: exhausted,
+          attempts: AVATAR_CLEANUP_MAX_ATTEMPTS,
+          status: "FAILED",
+        }),
+      ]),
+    );
   });
 });

@@ -59,7 +59,7 @@ export async function failAvatarCleanupJobs(
     entries.map((entry) => {
       const nextAttempts = entry.attempts + 1;
       const status = nextAttempts >= AVATAR_CLEANUP_MAX_ATTEMPTS ? "FAILED" : "PENDING";
-      return sql`(${entry.id}, ${nextAttempts}, ${entry.error.slice(0, AVATAR_CLEANUP_ERROR_MAX_LENGTH)}, ${status}::avatar_cleanup_status)`;
+      return sql`(${entry.id}::uuid, ${nextAttempts}::integer, ${entry.error.slice(0, AVATAR_CLEANUP_ERROR_MAX_LENGTH)}, ${status}::avatar_cleanup_status)`;
     }),
     sql`, `,
   );
@@ -70,6 +70,6 @@ export async function failAvatarCleanupJobs(
         last_error = measured.error,
         updated_at = now()
     FROM (VALUES ${values}) AS measured(id, attempts, error, status)
-    WHERE job.id = measured.id::uuid
+    WHERE job.id = measured.id
   `);
 }
