@@ -1,6 +1,7 @@
 import { and, asc, eq, gt, inArray, notExists } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { messages } from "../message/schema.js";
+import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { calls } from "./schema.js";
 
 const TERMINAL = ["REJECTED", "MISSED", "CANCELLED", "COMPLETED", "FAILED"] as const;
@@ -45,20 +46,23 @@ export async function backfillCallEvents(
     examined += rows.length;
     cursor = rows[rows.length - 1]!.id;
     if (!options.dryRun) {
-      const created = await db
-        .insert(messages)
-        .values(
-          rows.map((call) => ({
-            conversationId: call.conversationId,
-            senderId: call.callerId,
-            kind: "CALL" as const,
-            callId: call.id,
-            createdAt: call.endedAt ?? call.startedAt,
-          })),
-        )
-        .onConflictDoNothing()
-        .returning({ id: messages.id });
-      inserted += created.length;
+      inserted += await db.transaction(async (tx) => {
+        const created = await tx
+          .insert(messages)
+          .values(
+            rows.map((call) => ({
+              conversationId: call.conversationId,
+              senderId: call.callerId,
+              kind: "CALL" as const,
+              callId: call.id,
+              createdAt: call.endedAt ?? call.startedAt,
+            })),
+          )
+          .onConflictDoNothing()
+          .returning({ id: messages.id, conversationId: messages.conversationId });
+        await appendCreatedTimelineMessages(tx, created);
+        return created.length;
+      });
     }
     options.onProgress?.(examined, inserted);
   }

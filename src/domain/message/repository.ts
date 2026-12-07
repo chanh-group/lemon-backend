@@ -101,6 +101,10 @@ export interface MessageTimelineResult {
   hasMore: boolean;
   /** False when viewer had no active membership at the query snapshot. */
   authorized?: boolean;
+  syncCursor?: string;
+  createdIds?: string[];
+  removedIds?: string[];
+  resetRequired?: boolean;
 }
 
 export interface CreatedMessageResult {
@@ -132,6 +136,7 @@ export interface MessageRepository {
     cursor?: string,
     limit?: number,
     after?: string,
+    syncCursor?: string,
   ): Promise<MessageTimelineResult>;
   hideForUser(
     messageId: string,

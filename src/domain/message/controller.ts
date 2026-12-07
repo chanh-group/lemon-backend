@@ -30,6 +30,7 @@ import { getAuthUser, type AuthUser } from "../shared.js";
 import { parseCursorPage } from "../shared.js";
 import { MessageService } from "./service.js";
 import { DEFAULT_MESSAGE_PAGE_SIZE, MAX_MESSAGE_PAGE_SIZE } from "../pagination.constants.js";
+import { MESSAGE_SYNC_CURSOR_MAX_LENGTH } from "./constants.js";
 import {
   editMessageSchema,
   type EditMessageDto,
@@ -93,6 +94,24 @@ export class MessageController {
       after,
     );
     return ok(data);
+  }
+
+  @Get("conversations/:id/messages/changes")
+  async getMessageChanges(
+    @Req() req: { user?: unknown },
+    @Param("id", ParseUUIDPipe) conversationId: string,
+    @Query("cursor") cursor?: string,
+  ) {
+    if (
+      typeof cursor !== "string" ||
+      !cursor.length ||
+      cursor.length > MESSAGE_SYNC_CURSOR_MAX_LENGTH
+    ) {
+      throw new BusinessError("BAD_REQUEST");
+    }
+    return ok(
+      await this.messageService.getTimelineChanges(getAuthUser(req).id, conversationId, cursor),
+    );
   }
 
   @Get("conversations/:id/messages/:messageId/reply-target")
