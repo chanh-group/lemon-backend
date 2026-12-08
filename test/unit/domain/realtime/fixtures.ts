@@ -43,6 +43,8 @@ export const summary = {
   durationSecs: 0,
 };
 export const snapshot: GroupCallSnapshotResponse = {
+  id: ids.call,
+  calleeId: null,
   ...summary,
   caller,
   roster: [

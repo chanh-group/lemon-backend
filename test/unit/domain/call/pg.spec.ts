@@ -139,6 +139,18 @@ describe("CallPgRepository", () => {
     expect(result).toBeNull();
   });
 
+  it("loads known direct calls in one authorized batch and skips an empty batch", async () => {
+    const { db, whereMock } = makeDb();
+    whereMock.mockReturnValueOnce(makeWhereResult([rawRow]));
+    const repo = new CallPgRepository(db);
+    expect(await repo.findByIds([callId], callerId)).toHaveLength(1);
+    expect(await repo.findByIds([], callerId)).toEqual([]);
+    expect(whereMock).toHaveBeenCalledOnce();
+    const query = render(whereMock.mock.calls[0][0]);
+    expect(query.params).toContain("DIRECT");
+    expect(query.sql).toContain("call_history_hidden_for_users");
+  });
+
   it.each([
     { kind: "GROUP", calleeId: null, status: "GROUP_INIT" },
     { kind: "DIRECT", calleeId: null, status: "RINGING" },

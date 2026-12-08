@@ -839,7 +839,8 @@ describe("MessagePgRepository.findTimeline", () => {
     expect(detailsSql).toMatch(
       /from message_reactions\s+where "message_reactions"\."message_id" in/,
     );
-    expect(detailsSql).toMatch(/from calls\s+where "calls"\."id" in/);
+    expect(detailsSql).toMatch(/from calls\s+left join/);
+    expect(detailsSql).toContain('where "calls"."id" in');
     expect(details.sql).not.toMatch(/SELECT\s+\*/i);
     expect(details.params).toContain(messageId);
     expect(details.params).toContain(callId);

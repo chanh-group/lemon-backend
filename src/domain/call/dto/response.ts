@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { CallMedia, CallParticipant, CallStatus, LiveKitConnectionDetails } from "../types.js";
 import { callParticipantStateEnum } from "../schema.js";
 
-export interface CallResponse {
+export interface DirectCallResponse {
   id: string;
   conversationId: string;
   callerId: string;
@@ -18,11 +18,10 @@ export interface CallResponse {
   callee?: CallParticipant;
 }
 
+export type CallResponse = DirectCallResponse | GroupCallSnapshotResponse;
 export type InitiateCallResponse = CallResponse;
 
-export interface AcceptCallResponse extends CallResponse {
-  livekit: LiveKitConnectionDetails;
-}
+export type AcceptCallResponse = CallResponse & { livekit: LiveKitConnectionDetails };
 
 export interface CallTokenResponse {
   serverUrl: string;
@@ -80,6 +79,8 @@ const groupCallRosterMemberSchema = callUserSummarySchema.omit({ id: true }).ext
 
 /** Private viewer snapshot shared by REST and media-state ACK; connection credentials are excluded. */
 export const groupCallSnapshotSchema = groupCallSummarySchema.extend({
+  id: z.uuid(),
+  calleeId: z.null(),
   caller: callUserSummarySchema,
   roster: z.array(groupCallRosterMemberSchema),
   myState: z.enum(callParticipantStateEnum.enumValues).nullable(),

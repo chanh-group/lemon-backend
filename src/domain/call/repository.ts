@@ -20,6 +20,7 @@ export interface UpdateCallStatusInput {
 export interface CallRepository {
   createCall(input: CreateCallInput): Promise<CallWithUsers>;
   findById(callId: string): Promise<CallWithUsers | null>;
+  findByIds(callIds: readonly string[], userId: string): Promise<CallWithUsers[]>;
   findActiveCallForUser(userId: string): Promise<CallWithUsers | null>;
   updateStatus(
     callId: string,

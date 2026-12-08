@@ -67,6 +67,10 @@ export interface MessageResponse {
     endedAt: Date | null;
     endReason: string | null;
     durationSecs: number;
+    kind?: "GROUP";
+    joinedCount?: number;
+    hostUserId?: string | null;
+    placeholderMessageId?: string;
   };
   body: string | null;
   replyToId: string | null;

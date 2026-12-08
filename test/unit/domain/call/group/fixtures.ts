@@ -1,0 +1,192 @@
+import { v7 as uuidv7 } from "uuid";
+import type {
+  GroupCallData,
+  GroupCallRepository,
+  GroupCommand,
+  GroupStartInput,
+  GroupTiming,
+} from "../../../../../src/domain/call/group/repository.js";
+import {
+  reduceGroupCall,
+  GROUP_BUSY_STATES,
+} from "../../../../../src/domain/call/group/lifecycle.js";
+import { BusinessError } from "../../../../../src/utils/errors/business.js";
+import { ids as baseIds, caller } from "../../realtime/fixtures.js";
+
+export const ids = { ...baseIds, third: "0193a2b1-0000-7000-8000-000000000004" };
+
+export function callData(now = new Date()): GroupCallData {
+  const participants = [ids.caller, ids.member, ids.third].map((userId) => ({
+    callId: ids.call,
+    userId,
+    state: userId === ids.caller ? ("ACCEPTED" as const) : ("INVITED" as const),
+    isHost: userId === ids.caller,
+    invitedAt: now,
+    acceptedAt: userId === ids.caller ? now : null,
+    joinedAt: null,
+    leftAt: null,
+    joinAttemptId: userId === ids.caller ? ids.attempt : null,
+    user: { ...caller, id: userId },
+    membership: "ACTIVE" as const,
+  }));
+  return {
+    call: {
+      id: ids.call,
+      conversationId: ids.conversation,
+      callerId: ids.caller,
+      calleeId: null,
+      kind: "GROUP",
+      media: "VOICE",
+      status: "GROUP_INIT",
+      startedAt: now,
+      answeredAt: null,
+      endedAt: null,
+      endReason: null,
+      durationSecs: 0,
+    },
+    caller,
+    participants,
+    placeholderMessageId: ids.message,
+    joinedCount: 0,
+    liveUserIds: participants.map((p) => p.userId),
+    cardUserIds: participants.map((p) => p.userId),
+    historyUserIds: participants.map((p) => p.userId),
+  };
+}
+
+/** The repository boundary is in memory; production transition functions run unchanged. */
+export class MemoryGroupRepository implements GroupCallRepository {
+  readonly calls = new Map<string, GroupCallData>();
+  readonly hidden = new Set<string>();
+  readonly mutations: GroupCommand[] = [];
+  findCount = 0;
+  fail: Error | undefined;
+
+  async start(input: GroupStartInput) {
+    if (this.fail) throw this.fail;
+    if (
+      [...this.calls.values()].some(
+        (row) =>
+          row.call.conversationId === input.conversationId && row.call.status !== "COMPLETED",
+      )
+    )
+      throw new BusinessError("CONFLICT");
+    const data = callData(input.now);
+    data.call = {
+      ...data.call,
+      id: input.id,
+      conversationId: input.conversationId,
+      callerId: input.callerId,
+      media: input.media,
+    };
+    data.participants = data.participants.map((member) => ({
+      ...member,
+      callId: input.id,
+      joinAttemptId: member.userId === input.callerId ? input.attemptId : null,
+    }));
+    this.calls.set(input.id, data);
+    return data;
+  }
+
+  async findByIds(callIds: readonly string[]) {
+    this.findCount++;
+    if (this.fail) throw this.fail;
+    return callIds.flatMap((id) => {
+      const data = this.calls.get(id);
+      return data ? [this.visible(data)] : [];
+    });
+  }
+
+  async findRelevant(userId: string) {
+    return [...this.calls.values()].filter(
+      (data) =>
+        data.call.status !== "COMPLETED" &&
+        data.participants.some((member) => member.userId === userId),
+    );
+  }
+
+  async mutate(callId: string, command: GroupCommand, timing: GroupTiming) {
+    if (this.fail) throw this.fail;
+    this.mutations.push(command);
+    const before = this.calls.get(callId);
+    if (!before) throw new BusinessError("CALL_NOT_FOUND");
+    const draft = reduceGroupCall(before, command, timing);
+    const outcome =
+      JSON.stringify({ call: before.call, participants: before.participants }) ===
+      JSON.stringify({ call: draft.call, participants: draft.participants })
+        ? ("UNCHANGED" as const)
+        : ("CHANGED" as const);
+    const after = {
+      ...before,
+      ...draft,
+      joinedCount: draft.participants.filter((p) => p.state === "JOINED").length,
+    };
+    this.calls.set(callId, after);
+    return { before, after: this.visible(after), outcome, command };
+  }
+
+  async findOpen() {
+    return [...this.calls.values()].filter((data) => data.call.status !== "COMPLETED");
+  }
+  async hasBusyUsers(userIds: readonly string[], exceptCallId?: string) {
+    return [...this.calls.values()].some(
+      (data) =>
+        data.call.id !== exceptCallId &&
+        data.call.status !== "COMPLETED" &&
+        data.participants.some(
+          (member) => userIds.includes(member.userId) && GROUP_BUSY_STATES.has(member.state),
+        ),
+    );
+  }
+  async history(userId: string, limit: number, _cursor?: string, conversationId?: string) {
+    return {
+      items: [...this.calls.values()]
+        .filter(
+          (data) =>
+            data.participants.some((member) => member.userId === userId) &&
+            !this.hidden.has(`${data.call.id}:${userId}`) &&
+            (!conversationId || data.call.conversationId === conversationId),
+        )
+        .map((data) => data.call)
+        .slice(0, limit),
+      hasMore: false,
+    };
+  }
+  async hide(callId: string, userId: string) {
+    const key = `${callId}:${userId}`;
+    if (this.hidden.has(key)) return false;
+    this.hidden.add(key);
+    return true;
+  }
+  async hideAll(userId: string) {
+    let changed = false;
+    for (const data of this.calls.values())
+      if (data.call.status === "COMPLETED")
+        changed = (await this.hide(data.call.id, userId)) || changed;
+    return changed;
+  }
+  private visible(data: GroupCallData): GroupCallData {
+    return {
+      ...data,
+      liveUserIds: data.participants.filter((p) => p.membership === "ACTIVE").map((p) => p.userId),
+      historyUserIds: data.participants
+        .filter((p) => !this.hidden.has(`${data.call.id}:${p.userId}`))
+        .map((p) => p.userId),
+    };
+  }
+}
+
+export function joinedData(now = new Date()): GroupCallData {
+  const data = callData(now);
+  data.call.status = "GROUP_ACTIVE";
+  data.call.answeredAt = now;
+  data.participants = data.participants.map((member) => ({
+    ...member,
+    state: "JOINED",
+    acceptedAt: now,
+    joinedAt: now,
+    joinAttemptId: member.joinAttemptId ?? uuidv7(),
+  }));
+  data.joinedCount = data.participants.length;
+  return data;
+}

@@ -223,6 +223,38 @@ export class CallPgRepository implements CallRepository {
     return mapRow(rows[0]!);
   }
 
+  async findByIds(callIds: readonly string[], userId: string): Promise<CallWithUsers[]> {
+    if (!callIds.length) return [];
+    const rows = await this.db
+      .select({
+        call: calls,
+        caller: {
+          id: callerAlias.id,
+          username: callerAlias.username,
+          fullName: callerAlias.fullName,
+          avatarUrl: callerAlias.avatarUrl,
+        },
+        callee: {
+          id: calleeAlias.id,
+          username: calleeAlias.username,
+          fullName: calleeAlias.fullName,
+          avatarUrl: calleeAlias.avatarUrl,
+        },
+      })
+      .from(calls)
+      .leftJoin(callerAlias, eq(calls.callerId, callerAlias.id))
+      .leftJoin(calleeAlias, eq(calls.calleeId, calleeAlias.id))
+      .where(
+        and(
+          eq(calls.kind, "DIRECT"),
+          inArray(calls.id, [...callIds]),
+          or(eq(calls.callerId, userId), eq(calls.calleeId, userId)),
+          this.notHiddenForUser(userId),
+        ),
+      );
+    return rows.map(mapRow);
+  }
+
   async updateStatus(
     callId: string,
     expectedStatuses: CallStatus[],

@@ -30,7 +30,17 @@ import {
   DEFAULT_CALL_PAGE_SIZE,
   LIVEKIT_TOKEN_TTL_SECONDS,
 } from "./constants.js";
-import type { InitiateCallDto } from "./dto/request.js";
+import {
+  groupJoinSchema,
+  groupTokenSchema,
+  syncCallIdsSchema,
+  type InitiateCallDto,
+  type AcceptCallDto,
+  type GroupJoinDto,
+  type GroupLeaveDto,
+} from "./dto/request.js";
+import { GroupCallService } from "./group/service.js";
+import { SystemError } from "../../utils/errors/system.js";
 import type { AcceptCallResponse, CallResponse, InitiateCallResponse } from "./dto/response.js";
 import { toCallResponse } from "./dto/mapper.js";
 import { CALL_REPOSITORY, type CallRepository } from "./repository.js";
@@ -52,6 +62,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     private readonly realtimeService: RealtimeService,
     @Optional()
     private readonly userService?: UserService,
+    @Optional() private readonly groupCalls?: GroupCallService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -149,9 +160,18 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     };
   }
 
-  async getCallToken(userId: string, callId: string): Promise<LiveKitConnectionDetails> {
+  async getCallToken(
+    userId: string,
+    callId: string,
+    attemptId?: string,
+  ): Promise<LiveKitConnectionDetails> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) {
+        const parsed = groupTokenSchema.safeParse({ joinAttemptId: attemptId });
+        if (!parsed.success) throw new BusinessError("VALIDATION_ERROR");
+        return this.groupCalls.getToken(userId, callId, parsed.data.joinAttemptId);
+      }
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.callerId !== userId && call.calleeId !== userId) {
@@ -198,6 +218,8 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("NOT_PARTICIPANT");
     }
 
+    if (conversation.kind === "GROUP" && this.groupCalls)
+      return this.groupCalls.start(callerId, dto.conversationId, dto.media);
     if (conversation.kind !== "DIRECT" || !conversation.partner) {
       throw new BusinessError("BAD_REQUEST");
     }
@@ -231,12 +253,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     }
 
     // Check DB ground truth for active calls for both participants
-    const [callerActiveCall, calleeActiveCall] = await Promise.all([
+    const [callerActiveCall, calleeActiveCall, groupBusy] = await Promise.all([
       this.callRepo.findActiveCallForUser(callerId),
       this.callRepo.findActiveCallForUser(calleeId),
+      this.groupCalls?.hasBusyUsers([callerId, calleeId]) ?? false,
     ]);
 
-    if (callerActiveCall || calleeActiveCall) {
+    if (callerActiveCall || calleeActiveCall || groupBusy) {
       await Promise.allSettled([
         this.cache.releaseLock(callerLockKey, callId),
         this.cache.releaseLock(calleeLockKey, callId),
@@ -302,9 +325,18 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     return toCallResponse(call);
   }
 
-  async acceptCall(calleeId: string, callId: string): Promise<AcceptCallResponse> {
+  async acceptCall(
+    calleeId: string,
+    callId: string,
+    dto?: AcceptCallDto,
+  ): Promise<AcceptCallResponse> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) {
+        const parsed = groupJoinSchema.safeParse(dto);
+        if (!parsed.success) throw new BusinessError("VALIDATION_ERROR");
+        return this.groupCalls.join(calleeId, callId, parsed.data);
+      }
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.calleeId !== calleeId) {
@@ -369,6 +401,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   ): Promise<CallResponse> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) return this.groupCalls.reject(calleeId, callId);
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.calleeId !== calleeId) {
@@ -413,6 +446,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   async cancelCall(callerId: string, callId: string): Promise<CallResponse> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) return this.groupCalls.end(callerId, callId, "cancel");
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.callerId !== callerId) {
@@ -456,6 +490,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   async endCall(userId: string, callId: string, reason?: CallEndReason): Promise<CallResponse> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) return this.groupCalls.end(userId, callId, "end");
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.callerId !== userId && call.calleeId !== userId) {
@@ -712,12 +747,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
   async getActiveCall(userId: string): Promise<CallResponse | null> {
     const call = await this.callRepo.findActiveCallForUser(userId);
-    return call ? toCallResponse(call) : null;
+    return call ? toCallResponse(call) : this.groupCalls ? this.groupCalls.active(userId) : null;
   }
 
   async getCallById(userId: string, callId: string): Promise<CallResponse> {
     const call = await this.callRepo.findById(callId);
     if (!call) {
+      if (this.groupCalls) return this.groupCalls.detail(userId, callId);
       throw new BusinessError("CALL_NOT_FOUND");
     }
     if (call.callerId !== userId && call.calleeId !== userId) {
@@ -730,6 +766,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
   async hideCallHistory(userId: string, callId: string, socketId?: string): Promise<void> {
     const call = await this.callRepo.findById(callId);
+    if (!call && this.groupCalls) return this.groupCalls.hide(userId, callId, socketId);
     if (!call || (call.callerId !== userId && call.calleeId !== userId))
       throw new BusinessError("CALL_NOT_FOUND");
     if (["INITIATED", "RINGING", "ACCEPTED"].includes(call.status))
@@ -740,7 +777,11 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   }
 
   async clearCallHistory(userId: string, socketId?: string): Promise<void> {
-    if (await this.callRepo.hideAllHistoryForUser(userId)) {
+    const changes = await Promise.all([
+      this.callRepo.hideAllHistoryForUser(userId),
+      this.groupCalls?.clearHistory(userId) ?? false,
+    ]);
+    if (changes.some(Boolean)) {
       this.realtimeService.emitPrivateCallHistoryUpdated(userId, undefined, socketId);
     }
   }
@@ -754,6 +795,8 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     },
   ): Promise<CursorPage<CallResponse>> {
     const limit = options.limit ?? DEFAULT_CALL_PAGE_SIZE;
+    if (this.groupCalls)
+      return this.groupCalls.list(userId, limit, options.cursor, options.conversationId);
     if (options.conversationId) {
       const conv = await this.convRepo.findById(options.conversationId, userId);
       if (!conv) {
@@ -791,5 +834,34 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         this.disconnectTimers.delete(key);
       }
     }
+  }
+
+  async joinGroupCall(userId: string, callId: string, dto: GroupJoinDto) {
+    if (!this.groupCalls) throw new SystemError("unavailable", "Group call lifecycle unavailable");
+    return this.groupCalls.join(userId, callId, dto);
+  }
+
+  async leaveGroupCall(userId: string, callId: string, dto: GroupLeaveDto) {
+    if (!this.groupCalls) throw new SystemError("unavailable", "Group call lifecycle unavailable");
+    return this.groupCalls.leave(userId, callId, dto.joinAttemptId);
+  }
+
+  async syncCalls(userId: string, knownCallIds?: string) {
+    if (!this.groupCalls) throw new SystemError("unavailable", "Group call lifecycle unavailable");
+    const parsed = syncCallIdsSchema.safeParse(knownCallIds);
+    if (!parsed.success) throw new BusinessError("VALIDATION_ERROR");
+    const [group, direct, known] = await Promise.all([
+      this.groupCalls.sync(userId, parsed.data),
+      this.callRepo.findActiveCallForUser(userId),
+      this.callRepo.findByIds(parsed.data, userId),
+    ]);
+    return {
+      ...group,
+      activeCall: direct ? toCallResponse(direct) : group.activeCall,
+      calls: [...group.calls, ...known.map(toCallResponse)],
+      unavailableCallIds: group.unavailableCallIds.filter(
+        (id) => !known.some((call) => call.id === id),
+      ),
+    };
   }
 }

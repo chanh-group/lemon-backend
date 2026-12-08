@@ -1,12 +1,12 @@
 import type { CallWithUsers } from "../types.js";
 import {
   groupCallSnapshotSchema,
-  type CallResponse,
+  type DirectCallResponse,
   type GroupCallSnapshotResponse,
 } from "./response.js";
 import { SystemError } from "../../../utils/errors/system.js";
 
-export function toCallResponse(call: CallWithUsers): CallResponse {
+export function toCallResponse(call: CallWithUsers): DirectCallResponse {
   return {
     id: call.id,
     conversationId: call.conversationId,
