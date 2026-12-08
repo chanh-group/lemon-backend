@@ -25,3 +25,6 @@ export const MESSAGE_CLEANUP_RETRY_BASE_SECS = 60;
 export const MESSAGE_CLEANUP_RETRY_MAX_SECS = 3600;
 export const ALLOWED_MESSAGE_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"] as const;
 export type AllowedMessageReaction = (typeof ALLOWED_MESSAGE_REACTIONS)[number];
+/** Maximum retained revisions per conversation. Older cursors require a fresh timeline. */
+export const MESSAGE_SYNC_RETENTION = 4096;
+export const MESSAGE_SYNC_CURSOR_MAX_LENGTH = 128;

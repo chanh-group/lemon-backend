@@ -29,7 +29,7 @@ services:
 
   # Local LiveKit media server for voice/video calls.
   livekit:
-    image: livekit/livekit-server:v1.8.1
+    image: livekit/livekit-server:v1.13.11
     environment:
       LIVEKIT_PORT: "7880"
       LIVEKIT_KEYS: "devkey: dev_secret_at_least_32_bytes_long_for_local_only"

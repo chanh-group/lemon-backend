@@ -92,6 +92,10 @@ export interface MessageTimelineResponse {
   items: MessageResponse[];
   nextCursor?: string;
   hasMore: boolean;
+  syncCursor?: string;
+  createdIds?: string[];
+  removedIds?: string[];
+  resetRequired?: boolean;
 }
 
 export interface MessageWindowResponse extends MessageTimelineResponse {

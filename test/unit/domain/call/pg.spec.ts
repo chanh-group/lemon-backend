@@ -35,7 +35,7 @@ function makeDb() {
   const updateMock = vi.fn(() => ({ set: updateSetMock }));
 
   const insertReturningMock = vi.fn().mockResolvedValue([]);
-  const insertConflictMock = vi.fn().mockResolvedValue([]);
+  const insertConflictMock = vi.fn(() => ({ returning: insertReturningMock }));
   const insertValuesMock = vi.fn(() => ({
     returning: insertReturningMock,
     onConflictDoNothing: insertConflictMock,

@@ -451,6 +451,20 @@ export class MessageService {
     return this.decorateTimeline(conversationId, userId, timeline);
   }
 
+  async getTimelineChanges(userId: string, conversationId: string, cursor: string) {
+    await this.assertDirectConversationAllowed(conversationId, userId);
+    const timeline = await this.messageRepo.findTimeline(
+      conversationId,
+      userId,
+      undefined,
+      MAX_MESSAGE_PAGE_SIZE,
+      undefined,
+      cursor,
+    );
+    if (timeline.authorized === false) throw new BusinessError("NOT_PARTICIPANT");
+    return this.decorateTimeline(conversationId, userId, timeline);
+  }
+
   /** A window around an anchor message: newer half, anchor, then older half, newest first. */
   async getMessageWindow(
     userId: string,

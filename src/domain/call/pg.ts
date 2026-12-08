@@ -5,6 +5,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { users } from "../user/schema.js";
 import { messages } from "../message/schema.js";
+import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { toCursorPage, type CursorPage } from "../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
@@ -45,7 +46,7 @@ export class CallPgRepository implements CallRepository {
 
   private async insertCallEvents(tx: DbTx, terminalCalls: Call[]): Promise<void> {
     if (terminalCalls.length === 0) return;
-    await tx
+    const inserted = await tx
       .insert(messages)
       .values(
         terminalCalls.map((call) => ({
@@ -56,7 +57,10 @@ export class CallPgRepository implements CallRepository {
           createdAt: call.endedAt ?? call.startedAt,
         })),
       )
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning({ id: messages.id, conversationId: messages.conversationId });
+
+    await appendCreatedTimelineMessages(tx, inserted);
   }
 
   private notHiddenForUser(userId: string) {
@@ -78,15 +82,16 @@ export class CallPgRepository implements CallRepository {
     return Boolean(historyHidden);
   }
 
-  async hideHistoryForUser(callId: string, userId: string): Promise<void> {
-    await this.db
+  async hideHistoryForUser(callId: string, userId: string): Promise<boolean> {
+    const result = await this.db
       .insert(callHistoryHiddenForUsers)
       .values({ callId, userId })
       .onConflictDoNothing();
+    return (result.rowCount ?? 0) > 0;
   }
 
-  async hideAllHistoryForUser(userId: string): Promise<void> {
-    await this.db
+  async hideAllHistoryForUser(userId: string): Promise<boolean> {
+    const result = await this.db
       .insert(callHistoryHiddenForUsers)
       .select(
         this.db
@@ -104,6 +109,7 @@ export class CallPgRepository implements CallRepository {
           ),
       )
       .onConflictDoNothing();
+    return (result.rowCount ?? 0) > 0;
   }
 
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {

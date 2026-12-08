@@ -48,6 +48,7 @@ describe("CallService", () => {
   let emitCallMissedMock: Mock;
   let emitCallEndedMock: Mock;
   let emitCallHistoryUpdatedMock: Mock;
+  let emitPrivateCallHistoryUpdatedMock: Mock;
   let emitCallTimelineUpdatedMock: Mock;
   let emitCallUserDisconnectedMock: Mock;
   let emitCallUserReconnectedMock: Mock;
@@ -166,6 +167,7 @@ describe("CallService", () => {
     emitCallMissedMock = vi.fn();
     emitCallEndedMock = vi.fn();
     emitCallHistoryUpdatedMock = vi.fn();
+    emitPrivateCallHistoryUpdatedMock = vi.fn();
     emitCallTimelineUpdatedMock = vi.fn();
     emitCallUserDisconnectedMock = vi.fn();
     emitCallUserReconnectedMock = vi.fn();
@@ -180,6 +182,7 @@ describe("CallService", () => {
       emitCallMissed: emitCallMissedMock,
       emitCallEnded: emitCallEndedMock,
       emitCallHistoryUpdated: emitCallHistoryUpdatedMock,
+      emitPrivateCallHistoryUpdated: emitPrivateCallHistoryUpdatedMock,
       emitCallTimelineUpdated: emitCallTimelineUpdatedMock,
       emitCallUserDisconnected: emitCallUserDisconnectedMock,
       emitCallUserReconnected: emitCallUserReconnectedMock,
@@ -891,10 +894,17 @@ describe("CallService", () => {
   describe("hideCallHistory", () => {
     it("hides a finished call only for its participant and is safe to repeat", async () => {
       findByIdMock.mockResolvedValue({ ...mockCall, status: "COMPLETED" });
-      await service.hideCallHistory(callerId, callId);
+      hideHistoryForUserMock.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      await service.hideCallHistory(callerId, callId, "this-tab");
       await service.hideCallHistory(callerId, callId);
       expect(hideHistoryForUserMock).toHaveBeenCalledTimes(2);
       expect(hideHistoryForUserMock).toHaveBeenCalledWith(callId, callerId);
+      expect(emitPrivateCallHistoryUpdatedMock).toHaveBeenCalledExactlyOnceWith(
+        callerId,
+        callId,
+        "this-tab",
+      );
+      expect(emitCallHistoryUpdatedMock).not.toHaveBeenCalled();
     });
 
     it("does not disclose another user's call", async () => {
@@ -914,9 +924,15 @@ describe("CallService", () => {
   });
 
   it("clears call history in one repository operation for the current user", async () => {
+    hideAllHistoryForUserMock.mockResolvedValueOnce(true);
     await service.clearCallHistory(callerId);
     expect(hideAllHistoryForUserMock).toHaveBeenCalledExactlyOnceWith(callerId);
     expect(findByIdMock).not.toHaveBeenCalled();
+    expect(emitPrivateCallHistoryUpdatedMock).toHaveBeenCalledExactlyOnceWith(
+      callerId,
+      undefined,
+      undefined,
+    );
   });
 
   describe("listCalls", () => {

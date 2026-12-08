@@ -55,6 +55,12 @@ import {
   messages,
 } from "./schema.js";
 import { groupReactions } from "./dto/mapper.js";
+import {
+  appendTimelineChanges,
+  messageSyncRevision,
+  readTimelineChangePage,
+  snapshotSyncCursor,
+} from "./sync.pg.js";
 
 const MAX_TIMELINE_TRANSACTION_ATTEMPTS = 3;
 
@@ -410,6 +416,9 @@ export class MessagePgRepository implements MessageRepository {
           })
           .where(eq(conversations.id, messageData.conversationId));
 
+        await appendTimelineChanges(tx, newMsg.conversationId, [
+          { id: newMsg.id, kind: "created" },
+        ]);
         return {
           message: insertedAttachments ? { ...newMsg, attachments: insertedAttachments } : newMsg,
           isNew: true,
@@ -438,8 +447,10 @@ export class MessagePgRepository implements MessageRepository {
     cursor?: string,
     limit = DEFAULT_MESSAGE_PAGE_SIZE,
     after?: string,
+    syncCursor?: string,
   ): Promise<MessageTimelineResult> {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_MESSAGE_PAGE_SIZE);
+    const readsSyncCursor = syncCursor !== undefined || (!cursor && !after);
 
     if (!viewerId) return { items: [], hasMore: false, authorized: false };
     // Keep the membership row stable until the content and attachments have
@@ -448,7 +459,11 @@ export class MessagePgRepository implements MessageRepository {
       this.db.transaction(
         async (tx) => {
           const [membership] = await tx
-            .select({ id: conversationParticipants.conversationId })
+            .select({
+              id: conversationParticipants.conversationId,
+              joinGeneration: conversationParticipants.joinGeneration,
+              revision: readsSyncCursor ? messageSyncRevision(conversationId) : sql<string>`'0'`,
+            })
             .from(conversationParticipants)
             .where(
               and(
@@ -463,6 +478,30 @@ export class MessagePgRepository implements MessageRepository {
             return { items: [], hasMore: false, authorized: false };
           }
 
+          const scope = { conversationId, viewerId, ...membership };
+          const delta =
+            syncCursor === undefined
+              ? undefined
+              : await readTimelineChangePage(tx, scope, syncCursor, queryLimit);
+          if (syncCursor !== undefined && !delta) {
+            return { items: [], hasMore: false, authorized: true, resetRequired: true };
+          }
+          if (delta && delta.ids.length === 0) {
+            return {
+              items: [],
+              authorized: true,
+              hasMore: delta.hasMore,
+              syncCursor: delta.syncCursor,
+              createdIds: [],
+              removedIds: delta.removedIds,
+            };
+          }
+          const changedIds = delta
+            ? sql.join(
+                delta.ids.map((id) => sql`${id}::uuid`),
+                sql`, `,
+              )
+            : null;
           const anchorAt = (id: string) => sql`COALESCE(
       (SELECT created_at FROM messages WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid),
       (SELECT created_at FROM message_tombstones WHERE id = ${id}::uuid AND conversation_id = ${conversationId}::uuid)
@@ -526,6 +565,7 @@ export class MessagePgRepository implements MessageRepository {
         WHERE m.conversation_id = ${conversationId}::uuid
           AND ${messageNotHiddenForViewer(sql`m.id`, sql`${viewerId}::uuid`)}
           AND ${visibleToViewer("m")}
+          ${changedIds ? sql`AND m.id IN (${changedIds})` : sql``}
           ${beforeMessageClause} ${afterMessageClause}
         ORDER BY m.created_at ${order}, m.id ${order}
         LIMIT ${queryLimit + 1})
@@ -536,6 +576,7 @@ export class MessagePgRepository implements MessageRepository {
         WHERE t.conversation_id = ${conversationId}::uuid
           AND ${messageNotHiddenForViewer(sql`t.id`, sql`${viewerId}::uuid`)}
           AND ${visibleToViewer("t")}
+          ${changedIds ? sql`AND t.id IN (${changedIds})` : sql``}
           ${beforeTombstoneClause} ${afterTombstoneClause}
         ORDER BY t.created_at ${order}, t.id ${order}
         LIMIT ${queryLimit + 1})
@@ -570,8 +611,8 @@ export class MessagePgRepository implements MessageRepository {
       ORDER BY feed.created_at ${order}, feed.id ${order}
     `);
           const pageRows = page.rows;
-          const hasMore = pageRows.length > queryLimit;
-          const selected = hasMore ? pageRows.slice(0, queryLimit) : pageRows;
+          const hasMore = delta?.hasMore ?? pageRows.length > queryLimit;
+          const selected = pageRows.slice(0, queryLimit);
           const items = selected.flatMap((row) => {
             if (row.message_id) {
               return [
@@ -613,7 +654,18 @@ export class MessagePgRepository implements MessageRepository {
             }
             return [];
           });
-          const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
+          const nextCursor =
+            !delta && hasMore && items.length > 0 ? items[items.length - 1].id : undefined;
+          const visibleIds = new Set(items.map(({ id }) => id));
+          const syncFields = delta
+            ? {
+                syncCursor: delta.syncCursor,
+                createdIds: delta.createdIds.filter((id) => visibleIds.has(id)),
+                removedIds: delta.removedIds,
+              }
+            : readsSyncCursor
+              ? { syncCursor: snapshotSyncCursor(scope) }
+              : {};
 
           if (items.length === 0) {
             return {
@@ -621,11 +673,13 @@ export class MessagePgRepository implements MessageRepository {
               nextCursor,
               hasMore,
               authorized: true,
+              ...syncFields,
             };
           }
 
           const messageIds = items.filter((m) => !m.deletedAt).map((m) => m.id);
-          if (messageIds.length === 0) return { items, nextCursor, hasMore, authorized: true };
+          if (messageIds.length === 0)
+            return { items, nextCursor, hasMore, authorized: true, ...syncFields };
           const callIds = items.flatMap((message) => (message.callId ? [message.callId] : []));
           const details = await tx.execute<{
             detail_type: "attachment" | "reaction" | "call";
@@ -739,6 +793,7 @@ export class MessagePgRepository implements MessageRepository {
             nextCursor,
             hasMore,
             authorized: true,
+            ...syncFields,
           };
         },
         { isolationLevel: "repeatable read" },
@@ -850,6 +905,9 @@ export class MessagePgRepository implements MessageRepository {
           .update(conversations)
           .set({ unreadRevision: sql`${conversations.unreadRevision} + 1` })
           .where(eq(conversations.id, message.conversationId));
+        await appendTimelineChanges(tx, message.conversationId, [
+          { id: messageId, kind: "hidden", viewerId: userId },
+        ]);
       }
       return { conversationId: message.conversationId, inserted: Boolean(inserted) };
     });
@@ -1113,6 +1171,9 @@ export class MessagePgRepository implements MessageRepository {
           ),
         );
 
+      await appendTimelineChanges(tx, updated.conversationId, [
+        { id: updated.id, kind: "updated" },
+      ]);
       return updated;
     });
   }
@@ -1179,6 +1240,9 @@ export class MessagePgRepository implements MessageRepository {
         })
         .where(eq(conversations.id, deleted.conversationId));
 
+      await appendTimelineChanges(tx, deleted.conversationId, [
+        { id: deleted.id, kind: "updated" },
+      ]);
       return deleted;
     });
   }
@@ -1572,6 +1636,9 @@ export class MessagePgRepository implements MessageRepository {
           updatedAt: sql`CASE WHEN ${conversations.lastMessageId} = ${messageId}::uuid THEN now() ELSE ${conversations.updatedAt} END`,
         })
         .where(eq(conversations.id, message.conversationId));
+      await appendTimelineChanges(tx, message.conversationId, [
+        { id: message.id, kind: "updated" },
+      ]);
       return revokedMessage(tombstone);
     });
   }
@@ -1611,6 +1678,7 @@ export class MessagePgRepository implements MessageRepository {
         .from(messageReactions)
         .where(eq(messageReactions.messageId, messageId));
 
+      await appendTimelineChanges(tx, target.conversationId, [{ id: messageId, kind: "updated" }]);
       return {
         ...target,
         reactions: groupReactions(allReactions) ?? [],

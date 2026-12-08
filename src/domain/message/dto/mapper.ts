@@ -166,6 +166,10 @@ export async function toMessageTimelineAsync(
   return {
     items,
     ...(result.nextCursor !== undefined && { nextCursor: result.nextCursor }),
+    ...(result.syncCursor !== undefined && { syncCursor: result.syncCursor }),
+    ...(result.createdIds !== undefined && { createdIds: result.createdIds }),
+    ...(result.removedIds !== undefined && { removedIds: result.removedIds }),
+    ...(result.resetRequired && { resetRequired: true }),
     hasMore: result.hasMore,
   };
 }

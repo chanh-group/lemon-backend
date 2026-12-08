@@ -35,6 +35,35 @@ export const messageKindEnum = pgEnum("message_kind", [
 ]);
 export type MessageKind = (typeof messageKindEnum.enumValues)[number];
 
+export const messageSyncHeads = pgTable("message_sync_heads", {
+  conversationId: uuid("conversation_id")
+    .primaryKey()
+    .references(() => conversations.id, { onDelete: "cascade" }),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+});
+
+export const messageSyncChanges = pgTable(
+  "message_sync_changes",
+  {
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => messageSyncHeads.conversationId, { onDelete: "cascade" }),
+    revision: bigint("revision", { mode: "bigint" }).notNull(),
+    messageId: uuid("message_id").notNull(),
+    viewerId: uuid("viewer_id"),
+    kind: text("kind", { enum: ["created", "updated", "hidden"] }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.conversationId, table.revision] }),
+    check(
+      "message_sync_change_kind_chk",
+      sql`
+      (${table.kind} IN ('created', 'updated') AND ${table.viewerId} IS NULL)
+      OR (${table.kind} = 'hidden' AND ${table.viewerId} IS NOT NULL)`,
+    ),
+  ],
+);
+
 export const attachmentKindEnum = pgEnum("attachment_kind", ["IMAGE", "VIDEO", "AUDIO", "FILE"]);
 export const revokedContentCategoryEnum = pgEnum("revoked_content_category", [
   "MESSAGE",

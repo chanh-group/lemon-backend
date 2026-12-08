@@ -728,17 +728,21 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     return toCallResponse(call);
   }
 
-  async hideCallHistory(userId: string, callId: string): Promise<void> {
+  async hideCallHistory(userId: string, callId: string, socketId?: string): Promise<void> {
     const call = await this.callRepo.findById(callId);
     if (!call || (call.callerId !== userId && call.calleeId !== userId))
       throw new BusinessError("CALL_NOT_FOUND");
     if (["INITIATED", "RINGING", "ACCEPTED"].includes(call.status))
       throw new BusinessError("CALL_INVALID_STATE");
-    await this.callRepo.hideHistoryForUser(callId, userId);
+    if (await this.callRepo.hideHistoryForUser(callId, userId)) {
+      this.realtimeService.emitPrivateCallHistoryUpdated(userId, callId, socketId);
+    }
   }
 
-  async clearCallHistory(userId: string): Promise<void> {
-    await this.callRepo.hideAllHistoryForUser(userId);
+  async clearCallHistory(userId: string, socketId?: string): Promise<void> {
+    if (await this.callRepo.hideAllHistoryForUser(userId)) {
+      this.realtimeService.emitPrivateCallHistoryUpdated(userId, undefined, socketId);
+    }
   }
 
   async listCalls(
