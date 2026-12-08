@@ -3,6 +3,7 @@ import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, desc, eq, gte, gt, inArray, lte, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
+import { SystemError } from "../../utils/errors/system.js";
 import { users } from "../user/schema.js";
 import { messages } from "../message/schema.js";
 import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
@@ -15,7 +16,7 @@ import {
 } from "./constants.js";
 import type { CallRepository, CreateCallInput, UpdateCallStatusInput } from "./repository.js";
 import { callHistoryHiddenForUsers, calls, type Call } from "./schema.js";
-import type { CallWithUsers } from "./types.js";
+import type { CallStatus, CallWithUsers } from "./types.js";
 
 const callerAlias = alias(users, "call_caller");
 const calleeAlias = alias(users, "call_callee");
@@ -33,8 +34,19 @@ function mapRow(row: {
   caller: { id: string; username: string; fullName: string; avatarUrl: string | null } | null;
   callee: { id: string; username: string; fullName: string; avatarUrl: string | null } | null;
 }): CallWithUsers {
+  const { calleeId, status } = row.call;
+  if (
+    row.call.kind !== "DIRECT" ||
+    calleeId === null ||
+    status === "GROUP_INIT" ||
+    status === "GROUP_ACTIVE"
+  ) {
+    throw new SystemError("database", "Invalid direct call row");
+  }
   return {
     ...row.call,
+    calleeId,
+    status,
     ...(row.caller && { caller: row.caller }),
     ...(row.callee && { callee: row.callee }),
   };
@@ -103,6 +115,7 @@ export class CallPgRepository implements CallRepository {
           .from(calls)
           .where(
             and(
+              eq(calls.kind, "DIRECT"),
               or(eq(calls.callerId, userId), eq(calls.calleeId, userId)),
               inArray(calls.status, TERMINAL_STATUSES),
             ),
@@ -117,6 +130,7 @@ export class CallPgRepository implements CallRepository {
       .insert(calls)
       .values({
         ...(input.id && { id: input.id }),
+        kind: "DIRECT",
         conversationId: input.conversationId,
         callerId: input.callerId,
         calleeId: input.calleeId,
@@ -126,14 +140,12 @@ export class CallPgRepository implements CallRepository {
       .returning();
 
     if (!inserted) {
-      throw new Error("Failed to insert call");
+      throw new SystemError("database", "Failed to insert direct call");
     }
 
     const callWithUsers = await this.findById(inserted.id);
     if (!callWithUsers) {
-      return {
-        ...inserted,
-      };
+      return mapRow({ call: inserted, caller: null, callee: null });
     }
     return callWithUsers;
   }
@@ -158,7 +170,7 @@ export class CallPgRepository implements CallRepository {
       .from(calls)
       .leftJoin(callerAlias, eq(calls.callerId, callerAlias.id))
       .leftJoin(calleeAlias, eq(calls.calleeId, calleeAlias.id))
-      .where(eq(calls.id, callId));
+      .where(and(eq(calls.id, callId), eq(calls.kind, "DIRECT")));
 
     return row ? mapRow(row) : null;
   }
@@ -194,7 +206,7 @@ export class CallPgRepository implements CallRepository {
         .from(calls)
         .leftJoin(callerAlias, eq(calls.callerId, callerAlias.id))
         .leftJoin(calleeAlias, eq(calls.calleeId, calleeAlias.id))
-        .where(and(eq(column, userId), activeCondition))
+        .where(and(eq(calls.kind, "DIRECT"), eq(column, userId), activeCondition))
         .orderBy(desc(calls.startedAt), desc(calls.id))
         .limit(1);
 
@@ -213,7 +225,7 @@ export class CallPgRepository implements CallRepository {
 
   async updateStatus(
     callId: string,
-    expectedStatuses: Array<Call["status"]>,
+    expectedStatuses: CallStatus[],
     updates: UpdateCallStatusInput,
   ): Promise<CallWithUsers | null> {
     const updated = await this.db.transaction(async (tx) => {
@@ -225,7 +237,13 @@ export class CallPgRepository implements CallRepository {
           ...(updates.endedAt !== undefined && { endedAt: updates.endedAt }),
           ...(updates.endReason !== undefined && { endReason: updates.endReason }),
         })
-        .where(and(eq(calls.id, callId), inArray(calls.status, expectedStatuses)))
+        .where(
+          and(
+            eq(calls.kind, "DIRECT"),
+            eq(calls.id, callId),
+            inArray(calls.status, expectedStatuses),
+          ),
+        )
         .returning();
       if (row && TERMINAL_STATUSES.includes(row.status)) await this.insertCallEvents(tx, [row]);
       return row;
@@ -245,7 +263,11 @@ export class CallPgRepository implements CallRepository {
     cursor?: string,
   ): Promise<CursorPage<CallWithUsers>> {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_CALL_PAGE_SIZE);
-    const conditions = [eq(calls.conversationId, conversationId), this.notHiddenForUser(userId)];
+    const conditions = [
+      eq(calls.kind, "DIRECT"),
+      eq(calls.conversationId, conversationId),
+      this.notHiddenForUser(userId),
+    ];
 
     if (cursor) {
       const cursorStartedAt = sql`(SELECT c.started_at FROM calls c WHERE c.id = ${cursor})`;
@@ -291,6 +313,7 @@ export class CallPgRepository implements CallRepository {
   ): Promise<CursorPage<CallWithUsers>> {
     const queryLimit = Math.min(Math.max(limit, 1), MAX_CALL_PAGE_SIZE);
     const conditions = [
+      eq(calls.kind, "DIRECT"),
       or(eq(calls.callerId, userId), eq(calls.calleeId, userId))!,
       this.notHiddenForUser(userId),
     ];
@@ -347,7 +370,11 @@ export class CallPgRepository implements CallRepository {
           endReason: "MISSED_TIMEOUT",
         })
         .where(
-          and(inArray(calls.status, ["INITIATED", "RINGING"]), lt(calls.startedAt, thresholdDate)),
+          and(
+            eq(calls.kind, "DIRECT"),
+            inArray(calls.status, ["INITIATED", "RINGING"]),
+            lt(calls.startedAt, thresholdDate),
+          ),
         )
         .returning();
 
@@ -358,12 +385,18 @@ export class CallPgRepository implements CallRepository {
           endedAt: sql`${acceptedAt} + (${CALL_ACTIVE_LOCK_TTL_SECONDS} * interval '1 second')`,
           endReason: "MAX_DURATION",
         })
-        .where(and(eq(calls.status, "ACCEPTED"), lte(acceptedAt, activeThreshold)))
+        .where(
+          and(
+            eq(calls.kind, "DIRECT"),
+            eq(calls.status, "ACCEPTED"),
+            lte(acceptedAt, activeThreshold),
+          ),
+        )
         .returning();
 
       const terminalCalls = [...staleRingingRows, ...staleAcceptedRows];
       await this.insertCallEvents(tx, terminalCalls);
-      return terminalCalls.map((call) => ({ ...call }));
+      return terminalCalls.map((call) => mapRow({ call, caller: null, callee: null }));
     });
   }
 }

@@ -1,4 +1,5 @@
 import type { StoryPreview } from "../../story/types.js";
+import type { Call } from "../../call/schema.js";
 import type { MessageKind } from "../schema.js";
 
 export interface MessageAttachmentResponse {
@@ -58,17 +59,9 @@ export interface MessageResponse {
   call?: {
     id: string;
     callerId: string;
-    calleeId: string;
+    calleeId: Call["calleeId"];
     media: "VOICE" | "VIDEO";
-    status:
-      | "INITIATED"
-      | "RINGING"
-      | "ACCEPTED"
-      | "REJECTED"
-      | "MISSED"
-      | "CANCELLED"
-      | "COMPLETED"
-      | "FAILED";
+    status: Call["status"];
     startedAt: Date;
     answeredAt: Date | null;
     endedAt: Date | null;

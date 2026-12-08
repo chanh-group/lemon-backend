@@ -253,6 +253,13 @@
       "when": 1796632842215,
       "tag": "0035_message_reconnect_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796722981974,
+      "tag": "0036_group_call_schema",
+      "breakpoints": true
     }
   ]
 }

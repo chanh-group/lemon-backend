@@ -4,6 +4,7 @@ import type { SQL } from "drizzle-orm";
 import type { DrizzleDb } from "../../../../src/configs/database.js";
 import { CALL_ACTIVE_LOCK_TTL_SECONDS } from "../../../../src/domain/call/constants.js";
 import { CallPgRepository } from "../../../../src/domain/call/pg.js";
+import { SystemError } from "../../../../src/utils/errors/system.js";
 import type { Call } from "../../../../src/domain/call/schema.js";
 
 function makeWhereResult(rows: unknown[] = []) {
@@ -40,7 +41,8 @@ function makeDb() {
     returning: insertReturningMock,
     onConflictDoNothing: insertConflictMock,
   }));
-  const insertMock = vi.fn(() => ({ values: insertValuesMock }));
+  const insertSelectMock = vi.fn(() => ({ onConflictDoNothing: insertConflictMock }));
+  const insertMock = vi.fn(() => ({ values: insertValuesMock, select: insertSelectMock }));
 
   const dbFields = {
     select: selectMock,
@@ -82,6 +84,7 @@ describe("CallPgRepository", () => {
 
   const rawCall: Call = {
     id: callId,
+    kind: "DIRECT",
     conversationId: convId,
     callerId,
     calleeId,
@@ -121,6 +124,9 @@ describe("CallPgRepository", () => {
     expect(result?.id).toBe(callId);
     expect(result?.caller?.username).toBe("caller_user");
     expect(result?.callee?.username).toBe("callee_user");
+    const query = render(whereMock.mock.calls[0][0]);
+    expect(query.sql).toContain('"calls"."kind" =');
+    expect(query.params).toContain("DIRECT");
   });
 
   it("findById returns null when row is not found", async () => {
@@ -131,6 +137,45 @@ describe("CallPgRepository", () => {
     const result = await repo.findById("non-existent");
 
     expect(result).toBeNull();
+  });
+
+  it.each([
+    { kind: "GROUP", calleeId: null, status: "GROUP_INIT" },
+    { kind: "DIRECT", calleeId: null, status: "RINGING" },
+    { kind: "DIRECT", calleeId, status: "GROUP_ACTIVE" },
+  ])(
+    "rejects an invalid direct row with $kind/$status instead of returning corrupt data",
+    async (overrides) => {
+      const { db, whereMock } = makeDb();
+      whereMock.mockReturnValueOnce(
+        makeWhereResult([{ ...rawRow, call: { ...rawCall, ...overrides } }]),
+      );
+      await expect(new CallPgRepository(db).findById(callId)).rejects.toBeInstanceOf(SystemError);
+    },
+  );
+
+  it("returns the inserted direct call when the profile lookup no longer finds it", async () => {
+    const { db, insertReturningMock } = makeDb();
+    insertReturningMock.mockResolvedValueOnce([rawCall]);
+    const result = await new CallPgRepository(db).createCall({
+      conversationId: convId,
+      callerId,
+      calleeId,
+      media: "VIDEO",
+    });
+    expect(result).toMatchObject({ id: callId, calleeId, status: "INITIATED" });
+  });
+
+  it("reports a database error when inserting a direct call returns no row", async () => {
+    const { db } = makeDb();
+    await expect(
+      new CallPgRepository(db).createCall({
+        conversationId: convId,
+        callerId,
+        calleeId,
+        media: "VIDEO",
+      }),
+    ).rejects.toBeInstanceOf(SystemError);
   });
 
   it("createCall inserts call and retrieves with users", async () => {
@@ -167,10 +212,12 @@ describe("CallPgRepository", () => {
     expect(callerQuery.sql).toContain('"calls"."answered_at"');
     expect(callerQuery.sql).toContain('"calls"."started_at"');
     expect(callerQuery.params).toContainEqual(expect.any(Date));
+    expect(callerQuery.params).toContain("DIRECT");
+    expect(calleeQuery.params).toContain("DIRECT");
   });
 
   it("updateStatus updates status atomically and returns updated call", async () => {
-    const { db, updateReturningMock, whereMock } = makeDb();
+    const { db, updateReturningMock, whereMock, updateWhereMock } = makeDb();
     updateReturningMock.mockResolvedValueOnce([{ ...rawCall, status: "ACCEPTED" }]);
     whereMock.mockReturnValueOnce(
       makeWhereResult([
@@ -188,6 +235,9 @@ describe("CallPgRepository", () => {
     });
 
     expect(result?.status).toBe("ACCEPTED");
+    const condition = render(updateWhereMock.mock.calls[0][0]);
+    expect(condition.sql).toContain('"calls"."kind" =');
+    expect(condition.params).toContain("DIRECT");
   });
 
   it("updateStatus returns null if status condition does not match", async () => {
@@ -247,6 +297,7 @@ describe("CallPgRepository", () => {
 
     expect(page.items).toHaveLength(1);
     expect(page.hasMore).toBe(false);
+    expect(render(whereMock.mock.calls[0][0]).params).toContain("DIRECT");
   });
 
   it("findCallsByUser paginates calls for user", async () => {
@@ -262,6 +313,7 @@ describe("CallPgRepository", () => {
     expect(visibility.sql).toContain("call_history_hidden_for_users");
     expect(visibility.sql).not.toContain("message_hidden_for_users");
     expect(visibility.params).toContain(callerId);
+    expect(visibility.params).toContain("DIRECT");
   });
 
   it("checks whether a participant has hidden the call in their Calls history", async () => {
@@ -281,6 +333,18 @@ describe("CallPgRepository", () => {
     expect(whereMock).toHaveBeenCalledOnce();
   });
 
+  it("clears only terminal direct history without reading or writing group participants", async () => {
+    const { db, whereMock } = makeDb();
+    await expect(new CallPgRepository(db).hideAllHistoryForUser(callerId)).resolves.toBe(false);
+    const condition = render(whereMock.mock.calls[0][0]);
+    expect(condition.sql).toContain('"calls"."kind" =');
+    expect(condition.sql).toContain('"calls"."status" in');
+    expect(condition.sql).not.toContain("call_participants");
+    expect(condition.params).toContain("DIRECT");
+    expect(condition.params).toContain("COMPLETED");
+    expect(condition.params).not.toContain("GROUP_INIT");
+  });
+
   it("cleanupStaleCalls closes expired ringing and accepted calls", async () => {
     const { db, updateReturningMock, updateWhereMock, updateSetMock, insertConflictMock } =
       makeDb();
@@ -297,12 +361,14 @@ describe("CallPgRepository", () => {
 
     const staleRingingQuery = render(updateWhereMock.mock.calls[0][0]);
     expect(staleRingingQuery.sql).toContain('"calls"."status" in');
+    expect(staleRingingQuery.params).toContain("DIRECT");
     const staleAcceptedQuery = render(updateWhereMock.mock.calls[1][0]);
     expect(staleAcceptedQuery.sql).toContain('"calls"."status" =');
     expect(staleAcceptedQuery.sql).toContain(
       'coalesce("calls"."answered_at", "calls"."started_at") <=',
     );
     expect(staleAcceptedQuery.params).toContain("ACCEPTED");
+    expect(staleAcceptedQuery.params).toContain("DIRECT");
     const acceptedThreshold = staleAcceptedQuery.params.find(
       (param): param is Date => param instanceof Date,
     );

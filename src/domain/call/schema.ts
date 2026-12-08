@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   check,
   index,
   integer,
@@ -8,6 +9,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 import { uuidV7 } from "../../utils/database.js";
@@ -15,6 +17,7 @@ import { conversations } from "../conversation/schema.js";
 import { users } from "../user/schema.js";
 
 export const callMediaEnum = pgEnum("call_media", ["VOICE", "VIDEO"]);
+export const callKindEnum = pgEnum("call_kind", ["DIRECT", "GROUP"]);
 
 export const callStatusEnum = pgEnum("call_status", [
   "INITIATED",
@@ -25,21 +28,32 @@ export const callStatusEnum = pgEnum("call_status", [
   "CANCELLED",
   "COMPLETED",
   "FAILED",
+  "GROUP_INIT",
+  "GROUP_ACTIVE",
+]);
+
+export const callParticipantStateEnum = pgEnum("call_participant_state", [
+  "INVITED",
+  "ACCEPTED",
+  "JOINED",
+  "DECLINED",
+  "MISSED",
+  "RECONNECTING",
+  "LEFT",
 ]);
 
 export const calls = pgTable(
   "calls",
   {
     id: uuidV7("id").primaryKey(),
+    kind: callKindEnum("kind").notNull().default("DIRECT"),
     conversationId: uuid("conversation_id")
       .notNull()
       .references(() => conversations.id, { onDelete: "cascade" }),
     callerId: uuid("caller_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
-    calleeId: uuid("callee_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
+    calleeId: uuid("callee_id").references(() => users.id, { onDelete: "cascade" }),
     media: callMediaEnum("media").notNull(),
     status: callStatusEnum("status").notNull().default("INITIATED"),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
@@ -52,6 +66,25 @@ export const calls = pgTable(
   },
   (table) => [
     check("calls_no_self_chk", sql`${table.callerId} <> ${table.calleeId}`),
+    check(
+      "calls_kind_callee_chk",
+      sql`(${table.kind} = 'DIRECT' AND ${table.calleeId} IS NOT NULL)
+        OR (${table.kind} = 'GROUP' AND ${table.calleeId} IS NULL)`,
+    ),
+    // Compare status as text so the generated migration can add enum values and
+    // this constraint in one transaction without using uncommitted enum values.
+    check(
+      "calls_kind_status_chk",
+      sql`(${table.kind} = 'DIRECT' AND ${table.status}::text IN
+        ('INITIATED', 'RINGING', 'ACCEPTED', 'REJECTED', 'MISSED', 'CANCELLED', 'COMPLETED', 'FAILED'))
+        OR (${table.kind} = 'GROUP' AND ${table.status}::text IN
+        ('GROUP_INIT', 'GROUP_ACTIVE', 'COMPLETED'))`,
+    ),
+    // The status constraint makes every non-COMPLETED group call an open call.
+    // This predicate uses an existing enum value and remains immutable for PostgreSQL.
+    uniqueIndex("calls_group_open_uq")
+      .on(table.conversationId)
+      .where(sql`${table.kind} = 'GROUP' AND ${table.status} <> 'COMPLETED'`),
     index("calls_conv_idx").on(table.conversationId, table.startedAt.desc()),
     index("calls_caller_idx").on(table.callerId, table.status, table.startedAt.desc()),
     index("calls_callee_idx").on(table.calleeId, table.status, table.startedAt.desc()),
@@ -60,6 +93,41 @@ export const calls = pgTable(
 
 export type Call = typeof calls.$inferSelect;
 export type NewCall = typeof calls.$inferInsert;
+
+/** Invitation snapshot and media attempts for group calls only; direct calls never write here. */
+export const callParticipants = pgTable(
+  "call_participants",
+  {
+    callId: uuid("call_id")
+      .notNull()
+      .references(() => calls.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    state: callParticipantStateEnum("state").notNull().default("INVITED"),
+    isHost: boolean("is_host").notNull().default(false),
+    invitedAt: timestamp("invited_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+    joinedAt: timestamp("joined_at", { withTimezone: true, mode: "date" }),
+    leftAt: timestamp("left_at", { withTimezone: true, mode: "date" }),
+    joinAttemptId: uuid("join_attempt_id"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.callId, table.userId] }),
+    index("call_participants_user_call_idx").on(table.userId, table.callId),
+    index("call_participants_call_state_idx").on(table.callId, table.state),
+    uniqueIndex("call_participants_join_attempt_uq")
+      .on(table.joinAttemptId)
+      .where(sql`${table.joinAttemptId} IS NOT NULL`),
+    uniqueIndex("call_one_host")
+      .on(table.callId)
+      .where(sql`${table.isHost} = true`),
+  ],
+);
+
+// CallParticipant already names a user profile in types.ts.
+export type GroupCallParticipant = typeof callParticipants.$inferSelect;
+export type NewGroupCallParticipant = typeof callParticipants.$inferInsert;
 
 /** Hiding a call from history is private to one participant; the call itself remains intact. */
 export const callHistoryHiddenForUsers = pgTable(
