@@ -2,12 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { ChatGateway } from "../../../../src/domain/realtime/gateway.js";
 import {
   CALL_DISCONNECT_HANDLER,
+  GROUP_CALL_SOCKET_HANDLER,
   REDIS_DISCONNECT_GRACE_MS,
   TYPING_TTL_SECS,
 } from "../../../../src/domain/realtime/constants.js";
 import type { JwtConfig } from "../../../../src/domain/auth/jwt.js";
 import type { Redis } from "ioredis";
 import type { Server, Socket } from "socket.io";
+import { ids, snapshot } from "./fixtures.js";
+import { IoAdapter } from "@nestjs/platform-socket.io";
+import { EventEmitter } from "node:events";
+import { from } from "rxjs";
+import { SUBSCRIBE_EVENTS } from "../../../../src/domain/realtime/constants.js";
+import type { CallMediaStateAck } from "../../../../src/domain/realtime/dto/response.js";
 
 describe("ChatGateway", () => {
   let gateway: ChatGateway;
@@ -118,6 +125,7 @@ describe("ChatGateway", () => {
       { isActive: sessionActiveMock } as never,
       { track: revocationTrackMock } as never,
       { get: moduleGetMock } as never,
+      { checkMixedLimit: vi.fn().mockResolvedValue(true) } as never,
     );
   });
 
@@ -487,6 +495,157 @@ describe("ChatGateway", () => {
     });
   });
 
+  describe("group call socket boundary", () => {
+    function installGroupHandler() {
+      const handler = {
+        handleMediaState: vi.fn().mockResolvedValue(snapshot),
+        handleSocketConnected: vi.fn().mockResolvedValue(undefined),
+        handleSocketDisconnected: vi.fn().mockResolvedValue(undefined),
+      };
+      moduleGetMock.mockImplementation((token: unknown) =>
+        token === GROUP_CALL_SOCKET_HANDLER ? handler : undefined,
+      );
+      verifyAccessTokenMock.mockResolvedValue({
+        sub: mockUserId,
+        authVersion: 0,
+        exp: Math.floor(Date.now() / 1000) + 900,
+      });
+      return handler;
+    }
+
+    it("dispatches media-state to the lazy group provider and returns a private ACK", async () => {
+      const handler = installGroupHandler();
+      const { client, emitMock } = createMockSocket({ auth: { token: "valid-jwt" } });
+      await gateway.handleConnection(client);
+      const dto = { callId: ids.call, joinAttemptId: ids.attempt, connectionState: "CONNECTED" };
+      await expect(gateway.handleCallMediaState(client, dto)).resolves.toEqual({
+        ok: true,
+        data: { call: snapshot },
+      });
+      expect(handler.handleMediaState).toHaveBeenCalledWith(
+        { userId: mockUserId, socketId: client.id },
+        dto,
+      );
+      expect(moduleGetMock).toHaveBeenCalledWith(GROUP_CALL_SOCKET_HANDLER, { strict: false });
+      expect(emitMock).not.toHaveBeenCalledWith("call:media-state", expect.anything());
+      gateway.onApplicationShutdown();
+    });
+
+    it("delivers both success and validation errors through the actual Socket.IO adapter ACK", async () => {
+      installGroupHandler();
+      const emitter = Object.assign(new EventEmitter(), {
+        id: "adapter-socket",
+        data: { userId: mockUserId },
+        disconnected: false,
+        handshake: { address: "127.0.0.1", headers: {} },
+      });
+      const client = emitter as unknown as Socket;
+      const adapter = new IoAdapter();
+      adapter.bindMessageHandlers(
+        client,
+        [
+          {
+            message: SUBSCRIBE_EVENTS.CALL_MEDIA_STATE,
+            methodName: "handleCallMediaState",
+            isAckHandledManually: false,
+            callback: (data: unknown) => gateway.handleCallMediaState(client, data),
+          },
+        ],
+        (value: Promise<CallMediaStateAck>) => from(value),
+      );
+      try {
+        const success = new Promise<CallMediaStateAck>((resolve) => {
+          emitter.emit(
+            SUBSCRIBE_EVENTS.CALL_MEDIA_STATE,
+            { callId: ids.call, joinAttemptId: ids.attempt, connectionState: "CONNECTED" },
+            resolve,
+          );
+        });
+        expect(await success).toEqual({ ok: true, data: { call: snapshot } });
+        const invalid = new Promise<CallMediaStateAck>((resolve) => {
+          emitter.emit(SUBSCRIBE_EVENTS.CALL_MEDIA_STATE, { callId: "bad" }, resolve);
+        });
+        expect(await invalid).toMatchObject({ ok: false, error: { code: "VALIDATION_ERROR" } });
+      } finally {
+        emitter.emit("disconnect");
+      }
+      expect(emitter.listenerCount(SUBSCRIBE_EVENTS.CALL_MEDIA_STATE)).toBe(0);
+    });
+
+    it("waits for authentication before accepting media-state sent before ready", async () => {
+      const handler = installGroupHandler();
+      let releaseUser: (value: { isActive: boolean; authVersion: number }) => void = () => {};
+      findAuthUserMock.mockReturnValue(
+        new Promise((resolve) => {
+          releaseUser = resolve;
+        }),
+      );
+      const { client } = createMockSocket({ auth: { token: "valid-jwt" } });
+      const connecting = gateway.handleConnection(client);
+      const result = gateway.handleCallMediaState(client, {
+        callId: ids.call,
+        joinAttemptId: ids.attempt,
+        connectionState: "CONNECTED",
+      });
+      await Promise.resolve();
+      expect(handler.handleMediaState).not.toHaveBeenCalled();
+      releaseUser({ isActive: true, authVersion: 0 });
+      await connecting;
+      expect(await result).toMatchObject({ ok: true });
+      gateway.onApplicationShutdown();
+    });
+
+    it("notifies group lifecycle on every socket drop while preserving direct last-socket behavior", async () => {
+      const handler = installGroupHandler();
+      const direct = {
+        handleUserReconnect: vi.fn().mockResolvedValue(undefined),
+        handleUserDisconnect: vi.fn().mockResolvedValue(undefined),
+      };
+      moduleGetMock.mockImplementation((token: unknown) =>
+        token === GROUP_CALL_SOCKET_HANDLER ? handler : direct,
+      );
+      const first = createMockSocket({ auth: { token: "valid-jwt" } }).client;
+      const second = createMockSocket({ auth: { token: "valid-jwt" } }).client;
+      Object.defineProperty(second, "id", { value: "other-chat-tab" });
+      await gateway.handleConnection(first);
+      await gateway.handleConnection(second);
+      await gateway.handleDisconnect(first);
+      expect(handler.handleSocketDisconnected).toHaveBeenCalledExactlyOnceWith({
+        userId: mockUserId,
+        socketId: first.id,
+      });
+      expect(direct.handleUserDisconnect).not.toHaveBeenCalled();
+      await gateway.handleDisconnect(second);
+      expect(handler.handleSocketDisconnected).toHaveBeenCalledTimes(2);
+      expect(direct.handleUserDisconnect).toHaveBeenCalledExactlyOnceWith(mockUserId);
+      gateway.onApplicationShutdown();
+    });
+
+    it("notifies a ready socket without inventing a media CONNECTED transition", async () => {
+      const handler = installGroupHandler();
+      const { client, emitMock } = createMockSocket({ auth: { token: "valid-jwt" } });
+      await gateway.handleConnection(client);
+      expect(handler.handleSocketConnected).toHaveBeenCalledExactlyOnceWith({
+        userId: mockUserId,
+        socketId: client.id,
+      });
+      expect(handler.handleMediaState).not.toHaveBeenCalled();
+      expect(emitMock).toHaveBeenCalledWith("ready", { userId: mockUserId });
+      gateway.onApplicationShutdown();
+    });
+
+    it("returns UNAVAILABLE when the lifecycle phase has not been installed yet", async () => {
+      const { client } = createMockSocket({});
+      client.data = { userId: mockUserId };
+      const ack = await gateway.handleCallMediaState(client, {
+        callId: ids.call,
+        joinAttemptId: ids.attempt,
+        connectionState: "CONNECTED",
+      });
+      expect(ack).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    });
+  });
+
   describe("presence", () => {
     it("stores online presence with the live connection count", async () => {
       verifyAccessTokenMock.mockImplementation(async () => ({
@@ -522,10 +681,13 @@ describe("ChatGateway", () => {
         exp: Math.floor(Date.now() / 1000) + 900,
       }));
       const handleUserDisconnect = vi.fn().mockResolvedValue(undefined);
-      moduleGetMock.mockReturnValue({
+      const directHandler = {
         handleUserDisconnect,
         handleUserReconnect: vi.fn().mockResolvedValue(undefined),
-      });
+      };
+      moduleGetMock.mockImplementation((token: unknown) =>
+        token === CALL_DISCONNECT_HANDLER ? directHandler : undefined,
+      );
       const { client } = createMockSocket({ auth: { token: "valid-jwt" } });
 
       await gateway.handleConnection(client);
@@ -740,6 +902,7 @@ describe("ChatGateway", () => {
         { isActive: sessionActiveMock } as never,
         { track: vi.fn().mockReturnValue(vi.fn()) } as never,
         { get: vi.fn().mockReturnValue(undefined) } as never,
+        { checkMixedLimit: vi.fn().mockResolvedValue(true) } as never,
       );
       verifyAccessTokenMock.mockImplementation(async () => ({
         sub: mockUserId,
