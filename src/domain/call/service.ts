@@ -230,7 +230,9 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       CALL_RING_LOCK_TTL_SECONDS,
     );
     if (!calleeLocked) {
-      await this.cache.releaseLock(callerLockKey, callId).catch(() => {});
+      await this.cache.releaseLock(callerLockKey, callId).catch((err: unknown) => {
+        this.logger.warn("Failed to release caller lock", { callId, err });
+      });
       throw new BusinessError("CALL_USER_BUSY");
     }
 
@@ -622,7 +624,18 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     const timer = setTimeout(async () => {
       this.disconnectTimers.delete(timerKey);
       await this.endCall(userId, activeCall.id, CALL_END_REASON.DISCONNECTED_TIMEOUT).catch(
-        () => {},
+        (err: unknown) => {
+          if (
+            err instanceof BusinessError &&
+            (err.code === "CALL_NOT_FOUND" || err.code === "CALL_INVALID_STATE")
+          ) {
+            this.logger.debug("Call already ended during disconnect cleanup", {
+              callId: activeCall.id,
+            });
+          } else {
+            this.logger.warn("Failed to end disconnected call", { callId: activeCall.id, err });
+          }
+        },
       );
     }, CALL_DISCONNECT_GRACE_MS);
     timer.unref();

@@ -177,7 +177,7 @@ export class ChatGateway
     const currentConns = await this.presence.registerConnection(userId);
     this.resolveCallHandler()
       ?.handleUserReconnect(userId)
-      .catch(() => {});
+      .catch((err: unknown) => logger.debug("Call reconnect callback failed", { userId, err }));
 
     if (!client.disconnected) {
       client.emit(REALTIME_EVENTS.READY, { userId } satisfies SocketReadyEvent);
@@ -197,7 +197,7 @@ export class ChatGateway
     if (currentConns <= 0) {
       this.resolveCallHandler()
         ?.handleUserDisconnect(userId)
-        .catch(() => {});
+        .catch((err: unknown) => logger.debug("Call disconnect callback failed", { userId, err }));
     }
 
     logger.log(
