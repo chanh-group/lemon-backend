@@ -12,7 +12,7 @@ import {
 } from "./cleanup.pg.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, asc, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { get_env } from "../../helpers/index.js";
@@ -68,6 +68,29 @@ import {
   readTimelineChangePage,
   snapshotSyncCursor,
 } from "./sync.pg.js";
+
+// The active membership is share-locked by the caller. Re-evaluate visibility in
+// the mutation statement after any conversation-lock wait, using DB precision.
+function messageVisibleForWrite(tx: DbTx, userId: string) {
+  return and(
+    messageNotHiddenForViewer(sql`${messages.id}`, userId),
+    exists(
+      tx
+        .select({ userId: conversationParticipants.userId })
+        .from(conversationParticipants)
+        .where(
+          and(
+            eq(conversationParticipants.conversationId, messages.conversationId),
+            eq(conversationParticipants.userId, userId),
+            isNull(conversationParticipants.leftAt),
+            messageVisibleToParticipant(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+            ),
+          ),
+        ),
+    ),
+  );
+}
 
 const MAX_TIMELINE_TRANSACTION_ATTEMPTS = 3;
 
@@ -1182,6 +1205,7 @@ export class MessagePgRepository implements MessageRepository {
           eq(messages.id, messageId),
           eq(messages.conversationId, conversationId),
           eq(messages.senderId, userId),
+          messageNotHiddenForViewer(sql`${messages.id}`, userId),
         ),
       )
       .limit(1);
@@ -1223,6 +1247,7 @@ export class MessagePgRepository implements MessageRepository {
             eq(messages.senderId, senderId),
             ne(messages.kind, "CALL"),
             isNull(messages.deletedAt),
+            messageVisibleForWrite(tx, senderId),
           ),
         )
         .returning(messageColumns);
@@ -1294,6 +1319,7 @@ export class MessagePgRepository implements MessageRepository {
             eq(messages.id, messageId),
             eq(messages.senderId, senderId),
             isNull(messages.deletedAt),
+            messageVisibleForWrite(tx, senderId),
           ),
         )
         .returning(messageColumns);
@@ -1527,6 +1553,7 @@ export class MessagePgRepository implements MessageRepository {
         .where(
           and(
             eq(messages.id, messageId),
+            messageNotHiddenForViewer(sql`${messages.id}`, senderId),
             messageVisibleToParticipant(
               eq(messages.conversationId, conversationParticipants.conversationId),
             ),
