@@ -2,16 +2,9 @@
 // wire names. Do not inline these values at call sites (see AGENTS.md
 // "no magic values").
 
-import { TYPING_TTL_SECONDS } from "../../utils/cache/constants.js";
-
 // A Redis failure must persist for this long before all sockets are forcibly
 // disconnected; the debounce gives transient faults time to recover.
 export const REDIS_DISCONNECT_GRACE_MS = 5_000;
-
-// Typing indicator liveness window — the Redis typing key expires unless
-// refreshed by continued keystrokes. Derived from the cache-level constant so
-// both names share one source of truth.
-export const TYPING_TTL_SECS = TYPING_TTL_SECONDS;
 
 // Value stored in the Redis typing key — a presence marker, never parsed.
 export const TYPING_KEY_VALUE = "1";

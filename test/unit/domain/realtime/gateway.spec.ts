@@ -1,9 +1,9 @@
+import { TYPING_TTL_SECONDS } from "../../../../src/utils/cache/constants.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ChatGateway } from "../../../../src/domain/realtime/gateway.js";
 import {
   CALL_DISCONNECT_HANDLER,
   REDIS_DISCONNECT_GRACE_MS,
-  TYPING_TTL_SECS,
 } from "../../../../src/domain/realtime/constants.js";
 import type { JwtConfig } from "../../../../src/domain/auth/jwt.js";
 import type { Redis } from "ioredis";
@@ -956,7 +956,7 @@ describe("ChatGateway", () => {
         `typing:${mockConvId}:${mockUserId}`,
         "1",
         "EX",
-        TYPING_TTL_SECS,
+        TYPING_TTL_SECONDS,
       );
       expect(roomEmitMock).toHaveBeenCalledWith("typing", {
         conversationId: mockConvId,
