@@ -33,12 +33,14 @@ export interface FriendRequestRecord {
   createdAt: Date;
 }
 
+export type FriendshipLookup = Pick<Friendship, "id" | "requesterId" | "addresseeId" | "status">;
+
 export interface FriendRepository {
-  findByPair(userAId: string, userBId: string): Promise<Friendship | null>;
+  findByPair(userAId: string, userBId: string): Promise<FriendshipLookup | null>;
   createRequest(
     requesterId: string,
     addresseeId: string,
-  ): Promise<{ friendship: Friendship; created: boolean }>;
+  ): Promise<{ friendship: FriendshipLookup; created: boolean }>;
   listFriendsPage(
     userId: string,
     cursor: string | undefined,

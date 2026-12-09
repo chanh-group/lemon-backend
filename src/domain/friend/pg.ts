@@ -29,6 +29,21 @@ function decodeCursor(cursor: string | undefined): { createdAt: Date; id: string
   }
 }
 
+const friendshipColumns = {
+  id: friendships.id,
+  requesterId: friendships.requesterId,
+  addresseeId: friendships.addresseeId,
+  status: friendships.status,
+};
+
+const acceptedConversationColumns = {
+  id: conversations.id,
+  deletedAt: conversations.deletedAt,
+  lastMessagePreview: conversations.lastMessagePreview,
+  lastMessageAt: conversations.lastMessageAt,
+  createdAt: conversations.createdAt,
+};
+
 @Injectable()
 export class FriendPgRepository implements FriendRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
@@ -36,7 +51,7 @@ export class FriendPgRepository implements FriendRepository {
   async findByPair(userAId: string, userBId: string) {
     const [userLow, userHigh] = canonicalPair(userAId, userBId);
     const [row] = await this.db
-      .select()
+      .select(friendshipColumns)
       .from(friendships)
       .where(and(eq(friendships.userLow, userLow), eq(friendships.userHigh, userHigh)))
       .limit(1);
@@ -51,7 +66,7 @@ export class FriendPgRepository implements FriendRepository {
       .onConflictDoNothing({
         target: [friendships.userLow, friendships.userHigh],
       })
-      .returning();
+      .returning(friendshipColumns);
 
     if (created) return { friendship: created, created: true };
 
@@ -269,7 +284,7 @@ export class FriendPgRepository implements FriendRepository {
       const [userLow, userHigh] = canonicalPair(accepted.requesterId, accepted.addresseeId);
       const directKey = `${userLow}:${userHigh}`;
       let [conversation] = await tx
-        .select()
+        .select(acceptedConversationColumns)
         .from(conversations)
         .where(eq(conversations.directKey, directKey))
         .limit(1);
@@ -279,11 +294,11 @@ export class FriendPgRepository implements FriendRepository {
           .insert(conversations)
           .values({ kind: "DIRECT", directKey })
           .onConflictDoNothing()
-          .returning();
+          .returning(acceptedConversationColumns);
         // Another request may have created the same pair concurrently.
         if (!conversation) {
           [conversation] = await tx
-            .select()
+            .select(acceptedConversationColumns)
             .from(conversations)
             .where(eq(conversations.directKey, directKey))
             .limit(1);
@@ -297,7 +312,7 @@ export class FriendPgRepository implements FriendRepository {
           .update(conversations)
           .set({ deletedAt: null })
           .where(eq(conversations.id, conversation.id))
-          .returning();
+          .returning(acceptedConversationColumns);
       }
 
       await tx

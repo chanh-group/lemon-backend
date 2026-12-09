@@ -197,7 +197,11 @@ export class ConversationPgRepository implements ConversationRepository {
     createRequestHash: string;
   }): Promise<CreatedGroupResult> {
     const [existing] = await this.db
-      .select()
+      .select({
+        id: conversations.id,
+        deletedAt: conversations.deletedAt,
+        createRequestHash: conversations.createRequestHash,
+      })
       .from(conversations)
       .where(
         and(
@@ -227,7 +231,12 @@ export class ConversationPgRepository implements ConversationRepository {
             createRequestId: input.clientRequestId,
             createRequestHash: input.createRequestHash,
           })
-          .returning();
+          .returning({
+            id: conversations.id,
+            title: conversations.title,
+            avatarUrl: conversations.avatarUrl,
+            createdAt: conversations.createdAt,
+          });
         await tx.insert(conversationParticipants).values([
           {
             conversationId: group.id,
@@ -320,7 +329,16 @@ export class ConversationPgRepository implements ConversationRepository {
   ): Promise<ConversationWithPartner> {
     return this.db.transaction(async (tx) => {
       const [group] = await tx
-        .select()
+        .select({
+          kind: conversations.kind,
+          deletedAt: conversations.deletedAt,
+          lastMessageId: conversations.lastMessageId,
+          lastMessageAt: conversations.lastMessageAt,
+          title: conversations.title,
+          avatarUrl: conversations.avatarUrl,
+          lastMessagePreview: conversations.lastMessagePreview,
+          createdAt: conversations.createdAt,
+        })
         .from(conversations)
         .where(eq(conversations.id, conversationId))
         .for("update")
@@ -666,7 +684,7 @@ export class ConversationPgRepository implements ConversationRepository {
   async leaveGroup(conversationId: string, userId: string): Promise<{ closed: boolean }> {
     return this.db.transaction(async (tx) => {
       const [group] = await tx
-        .select()
+        .select({ kind: conversations.kind, avatarUrl: conversations.avatarUrl })
         .from(conversations)
         .where(eq(conversations.id, conversationId))
         .for("update")
@@ -1004,7 +1022,13 @@ export class ConversationPgRepository implements ConversationRepository {
     try {
       return await this.db.transaction(async (tx) => {
         const [existingConv] = await tx
-          .select()
+          .select({
+            id: conversations.id,
+            createdAt: conversations.createdAt,
+            lastMessageId: conversations.lastMessageId,
+            lastMessagePreview: conversations.lastMessagePreview,
+            lastMessageAt: conversations.lastMessageAt,
+          })
           .from(conversations)
           .where(and(eq(conversations.directKey, directKey), isNull(conversations.deletedAt)))
           .limit(1);
@@ -1035,7 +1059,7 @@ export class ConversationPgRepository implements ConversationRepository {
               kind: "DIRECT",
               directKey,
             })
-            .returning();
+            .returning({ id: conversations.id, createdAt: conversations.createdAt });
           convId = newConv.id;
           createdAt = newConv.createdAt;
         }
