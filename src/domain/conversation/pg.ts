@@ -1,3 +1,9 @@
+import {
+  getGroupMembership as getGroupMembershipInDb,
+  isParticipant as isParticipantInDb,
+  getParticipantUserIds as getParticipantUserIdsInDb,
+  getActiveConversationIds as getActiveConversationIdsInDb,
+} from "./membership.pg.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { v7 as uuidv7 } from "uuid";
@@ -822,21 +828,7 @@ export class ConversationPgRepository implements ConversationRepository {
   }
 
   async getGroupMembership(conversationId: string, userId: string) {
-    const [row] = await this.db
-      .select({
-        role: conversationParticipants.role,
-        historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
-      })
-      .from(conversationParticipants)
-      .where(
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          eq(conversationParticipants.userId, userId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .limit(1);
-    return row ?? null;
+    return getGroupMembershipInDb(this.db, conversationId, userId);
   }
 
   async canAccessMessage(
@@ -1396,41 +1388,15 @@ export class ConversationPgRepository implements ConversationRepository {
   }
 
   async isParticipant(conversationId: string, userId: string): Promise<boolean> {
-    const [row] = await this.db
-      .select({ conversationId: conversationParticipants.conversationId })
-      .from(conversationParticipants)
-      .where(
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          eq(conversationParticipants.userId, userId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .limit(1);
-    return Boolean(row);
+    return isParticipantInDb(this.db, conversationId, userId);
   }
 
   async getParticipantUserIds(conversationId: string): Promise<string[]> {
-    const rows = await this.db
-      .select({ userId: conversationParticipants.userId })
-      .from(conversationParticipants)
-      .where(
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      );
-    return rows.map((r) => r.userId);
+    return getParticipantUserIdsInDb(this.db, conversationId);
   }
 
   async getActiveConversationIds(userId: string): Promise<string[]> {
-    const rows = await this.db
-      .select({ conversationId: conversationParticipants.conversationId })
-      .from(conversationParticipants)
-      .where(
-        and(eq(conversationParticipants.userId, userId), isNull(conversationParticipants.leftAt)),
-      );
-    return rows.map((row) => row.conversationId);
+    return getActiveConversationIdsInDb(this.db, userId);
   }
 
   async updateLastRead(conversationId: string, userId: string, messageId: string): Promise<void> {
