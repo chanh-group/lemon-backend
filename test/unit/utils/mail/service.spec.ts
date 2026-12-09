@@ -1,3 +1,4 @@
+import PQueue from "p-queue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import nodemailer from "nodemailer";
 import { MailService } from "../../../../src/utils/mail/service.js";
@@ -268,5 +269,67 @@ describe("MailService", () => {
     for (const release of releases) release({ messageId: "first" });
     await service.onModuleDestroy();
     expect(mockSendMail).toHaveBeenCalledTimes(MAIL_QUEUE_MAX_SIZE + MAIL_QUEUE_CONCURRENCY);
+  });
+  it.each(["otp", "raw"])(
+    "handles a rejected %s queue promise without logging mail data",
+    async (kind) => {
+      const service = new MailService({
+        host: "",
+        port: 587,
+        username: "",
+        password: "",
+        from: "",
+      });
+      const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+      vi.spyOn(PQueue.prototype, "add").mockRejectedValueOnce(
+        new Error("secret@example.test OTP 123456"),
+      );
+      if (kind === "otp")
+        await service.sendOtp({
+          to: "secret@example.test",
+          code: "123456",
+          purpose: "signup",
+          lang: "vi",
+        });
+      else
+        await service.sendRaw({
+          to: "secret@example.test",
+          subject: "123456",
+          text: "123456",
+          html: "123456",
+        });
+      await Promise.resolve();
+      expect(warn).toHaveBeenCalledWith("Mail queue task failed", {
+        action: "mail.queue_task_failed",
+        attempt: 1,
+      });
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/secret@example|123456/);
+      await service.onModuleDestroy();
+    },
+  );
+
+  it("observes a retry enqueue rejection without exposing delivery content", async () => {
+    enableSmtp();
+    vi.useFakeTimers();
+    stubTransport(vi.fn().mockRejectedValue(new Error("recipient@example.test 123456")));
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const service = new MailService();
+    await service.sendRaw({
+      to: "recipient@example.test",
+      subject: "123456",
+      text: "123456",
+      html: "123456",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.spyOn(PQueue.prototype, "add").mockRejectedValueOnce(
+      new Error("recipient@example.test 123456"),
+    );
+    await vi.advanceTimersByTimeAsync(MAIL_RETRY_BACKOFFS_MS[0]);
+    expect(warn).toHaveBeenCalledWith("Mail queue task failed", {
+      action: "mail.queue_task_failed",
+      attempt: 2,
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/recipient@example|123456/);
+    await service.onModuleDestroy();
   });
 });
