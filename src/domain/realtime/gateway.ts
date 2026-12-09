@@ -112,13 +112,9 @@ export class ChatGateway
       client.disconnect(true);
       return;
     }
-    let user: Awaited<ReturnType<UserService["findById"]>>;
-    let active: boolean;
+    let state: Awaited<ReturnType<AuthSessionRepository["findAuthState"]>>;
     try {
-      [user, active] = await Promise.all([
-        this.userService.findById(payload.sub),
-        this.sessions.isActive(payload.sub, payload.sid),
-      ]);
+      state = await this.sessions.findAuthState(payload.sub, payload.sid);
     } catch (err) {
       this.auth.untrack(client);
       logger.error("Socket authentication state query failed", { err });
@@ -126,7 +122,12 @@ export class ChatGateway
       client.disconnect(true);
       return;
     }
-    if (!user || !user.isActive || !active || user.authVersion !== payload.authVersion) {
+    if (
+      !state ||
+      !state.isActive ||
+      !state.sessionActive ||
+      state.authVersion !== payload.authVersion
+    ) {
       this.auth.untrack(client);
       client.emit(REALTIME_EVENTS.ERROR, { code: SOCKET_ERROR_CODES.UNAUTHORIZED });
       client.disconnect(true);
