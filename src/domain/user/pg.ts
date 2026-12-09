@@ -11,8 +11,9 @@ import type {
 import type { NewUser, User } from "./schema.js";
 import type { UserSummary } from "./dto/response.js";
 import { users } from "./schema.js";
-import { toCursorPage } from "../shared.js";
+import { toCursorPage, isUuid } from "../shared.js";
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "../pagination.constants.js";
+import { BusinessError } from "../../utils/errors/business.js";
 import { AUTH_REVOCATION_CHANNEL } from "../auth/constants.js";
 import {
   USER_SEARCH_RANK_FALLBACK,
@@ -24,23 +25,22 @@ function encodeSearchCursor(rank: number, id: string): string {
   return Buffer.from(`${rank}:${id}`).toString("base64url");
 }
 
-function decodeSearchCursor(cursor: string): { rank: number; id: string } | null {
-  try {
-    const [rank, id] = Buffer.from(cursor, "base64url").toString("utf8").split(":");
-    const value = Number(rank);
-    return Number.isInteger(value) && value >= 0 && value <= USER_SEARCH_RANK_MAX && id
-      ? { rank: value, id }
-      : null;
-  } catch {
-    return null;
+function decodeSearchCursor(cursor: string): { rank: number; id: string } {
+  const parts = Buffer.from(cursor, "base64url").toString("utf8").split(":");
+  const [rank, id] = parts;
+  const value = Number(rank);
+  if (
+    parts.length !== 2 ||
+    !/^[0-9]+$/.test(rank ?? "") ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > USER_SEARCH_RANK_MAX ||
+    !id ||
+    !isUuid(id)
+  ) {
+    throw new BusinessError("BAD_REQUEST");
   }
-}
-
-function searchRank(user: Pick<User, "username" | "fullName">, query: string): number {
-  if (user.username === query) return 0;
-  if (user.username.startsWith(query)) return 1;
-  if (user.fullName.toLowerCase().startsWith(query)) return USER_SEARCH_RANK_FULL_NAME_PREFIX;
-  return USER_SEARCH_RANK_FALLBACK;
+  return { rank: value, id };
 }
 
 const summaryColumns = {
@@ -157,9 +157,10 @@ export class UserPgRepository implements UserRepository {
     cursor?: string,
     limit = DEFAULT_PAGE_SIZE,
   ) {
-    const clean = query.trim().toLowerCase().replaceAll("%", "\\%").replaceAll("_", "\\_");
-    const pattern = `%${clean}%`;
-    const prefix = `${clean}%`;
+    const clean = query.trim().toLowerCase();
+    const escaped = clean.replace(/[\\%_]/g, "\\$&");
+    const pattern = `%${escaped}%`;
+    const prefix = `${escaped}%`;
     const usernameRank = sql<number>`CASE
       WHEN ${users.username} = ${clean} THEN 0
       WHEN ${users.username} ILIKE ${prefix} THEN 1
@@ -175,8 +176,11 @@ export class UserPgRepository implements UserRepository {
       filters.push(ne(users.id, excludeId));
     }
     if (cursor) {
-      const decoded = decodeSearchCursor(cursor);
-      if (decoded) {
+      if (field === "email") {
+        if (!isUuid(cursor)) throw new BusinessError("BAD_REQUEST");
+        filters.push(gt(users.id, cursor));
+      } else {
+        const decoded = decodeSearchCursor(cursor);
         filters.push(
           or(
             gt(usernameRank, decoded.rank),
@@ -185,21 +189,20 @@ export class UserPgRepository implements UserRepository {
         );
       }
     }
-    const pageSize = Math.min(limit, MAX_PAGE_SIZE);
+    const pageSize = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
     const rows = await this.db
       .select({
-        id: users.id,
-        username: users.username,
-        fullName: users.fullName,
-        avatarUrl: users.avatarUrl,
+        ...summaryColumns,
+        rank: field === "username" ? usernameRank : sql<number>`0`,
       })
       .from(users)
       .where(and(...filters))
       .orderBy(field === "email" ? asc(users.id) : asc(usernameRank), asc(users.id))
       .limit(pageSize + 1);
-    return toCursorPage(rows, pageSize, (user) =>
-      field === "email" ? user.id : encodeSearchCursor(searchRank(user, clean), user.id),
+    const page = toCursorPage(rows, pageSize, (user) =>
+      field === "email" ? user.id : encodeSearchCursor(user.rank, user.id),
     );
+    return { ...page, items: page.items.map(({ rank: _rank, ...user }) => user) };
   }
 
   async create(data: NewUser): Promise<UserProfile> {
