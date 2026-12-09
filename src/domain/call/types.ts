@@ -1,36 +1,17 @@
+import { CALL_STATUS, CALL_END_REASON, CALL_MEDIA, CALL_REJECT_REASON } from "./constants.js";
 export interface LiveKitConnectionDetails {
   serverUrl: string;
   room: string;
   token: string;
 }
 
-export type CallMedia = "VOICE" | "VIDEO";
+export type CallMedia = (typeof CALL_MEDIA)[keyof typeof CALL_MEDIA];
 
-export type CallStatus =
-  | "INITIATED"
-  | "RINGING"
-  | "ACCEPTED"
-  | "REJECTED"
-  | "MISSED"
-  | "CANCELLED"
-  | "COMPLETED"
-  | "FAILED";
+export type CallStatus = (typeof CALL_STATUS)[keyof typeof CALL_STATUS];
 
-export type CallEndReason =
-  | "NORMAL"
-  | "REJECTED"
-  | "MISSED_TIMEOUT"
-  | "CANCELLED"
-  | "DISCONNECTED_TIMEOUT"
-  | "MAX_DURATION"
-  | "WINDOW_CLOSED"
-  | "USER_HANGUP"
-  | "USER_DECLINED"
-  | "CALLEE_OFFLINE"
-  | "BUSY"
-  | "FAILED";
+export type CallEndReason = (typeof CALL_END_REASON)[keyof typeof CALL_END_REASON];
 
-export type CallRejectReason = "USER_DECLINED" | "CALLEE_OFFLINE" | "BUSY";
+export type CallRejectReason = (typeof CALL_REJECT_REASON)[keyof typeof CALL_REJECT_REASON];
 
 export interface CallParticipant {
   id: string;

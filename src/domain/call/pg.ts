@@ -1,3 +1,4 @@
+import { CALL_STATUS, CALL_END_REASON } from "./constants.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, desc, eq, gte, gt, inArray, lte, lt, or, sql } from "drizzle-orm";
@@ -21,11 +22,11 @@ const callerAlias = alias(users, "call_caller");
 const calleeAlias = alias(users, "call_callee");
 type DbTx = Parameters<Parameters<DrizzleDb["transaction"]>[0]>[0];
 const TERMINAL_STATUSES: ReadonlyArray<Call["status"]> = [
-  "REJECTED",
-  "MISSED",
-  "CANCELLED",
-  "COMPLETED",
-  "FAILED",
+  CALL_STATUS.REJECTED,
+  CALL_STATUS.MISSED,
+  CALL_STATUS.CANCELLED,
+  CALL_STATUS.COMPLETED,
+  CALL_STATUS.FAILED,
 ];
 
 function mapRow(row: {
@@ -136,7 +137,7 @@ export class CallPgRepository implements CallRepository {
         callerId: input.callerId,
         calleeId: input.calleeId,
         media: input.media,
-        status: input.status ?? "INITIATED",
+        status: input.status ?? CALL_STATUS.INITIATED,
       })
       .returning(callColumns);
 
@@ -185,8 +186,11 @@ export class CallPgRepository implements CallRepository {
     // One query per side so each uses its (caller_id|callee_id, status,
     // started_at) index instead of a BitmapOr over both.
     const activeCondition = or(
-      and(eq(calls.status, "ACCEPTED"), gt(acceptedAt, activeThreshold)),
-      and(inArray(calls.status, ["INITIATED", "RINGING"]), gte(calls.startedAt, ringThreshold)),
+      and(eq(calls.status, CALL_STATUS.ACCEPTED), gt(acceptedAt, activeThreshold)),
+      and(
+        inArray(calls.status, [CALL_STATUS.INITIATED, CALL_STATUS.RINGING]),
+        gte(calls.startedAt, ringThreshold),
+      ),
     );
     const selection = {
       call: callColumns,
@@ -357,23 +361,26 @@ export class CallPgRepository implements CallRepository {
       const staleRingingRows = await tx
         .update(calls)
         .set({
-          status: "MISSED",
+          status: CALL_STATUS.MISSED,
           endedAt: new Date(),
-          endReason: "MISSED_TIMEOUT",
+          endReason: CALL_END_REASON.MISSED_TIMEOUT,
         })
         .where(
-          and(inArray(calls.status, ["INITIATED", "RINGING"]), lt(calls.startedAt, thresholdDate)),
+          and(
+            inArray(calls.status, [CALL_STATUS.INITIATED, CALL_STATUS.RINGING]),
+            lt(calls.startedAt, thresholdDate),
+          ),
         )
         .returning(callColumns);
 
       const staleAcceptedRows = await tx
         .update(calls)
         .set({
-          status: "COMPLETED",
+          status: CALL_STATUS.COMPLETED,
           endedAt: sql`${acceptedAt} + (${CALL_ACTIVE_LOCK_TTL_SECONDS} * interval '1 second')`,
-          endReason: "MAX_DURATION",
+          endReason: CALL_END_REASON.MAX_DURATION,
         })
-        .where(and(eq(calls.status, "ACCEPTED"), lte(acceptedAt, activeThreshold)))
+        .where(and(eq(calls.status, CALL_STATUS.ACCEPTED), lte(acceptedAt, activeThreshold)))
         .returning(callColumns);
 
       const terminalCalls = [...staleRingingRows, ...staleAcceptedRows];
