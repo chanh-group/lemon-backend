@@ -132,7 +132,7 @@ export class ConversationService {
     }
 
     const [targetUser, canChat, existing] = await Promise.all([
-      settleRead(this.userRepo.findById(targetUserId)),
+      settleRead(this.userRepo.findIdentityById(targetUserId)),
       settleRead(this.friendService.assertCanChat(userId, targetUserId)),
       settleRead(this.convRepo.findDirectByParticipants(userId, targetUserId)),
     ]);
@@ -189,7 +189,7 @@ export class ConversationService {
     };
 
     const [creator, users, accepted] = await Promise.all([
-      this.userRepo.findById(userId),
+      this.userRepo.findIdentityById(userId),
       this.userRepo.findByIds(input.memberIds),
       this.friendService.findAcceptedFriendIds(userId, input.memberIds),
     ]);

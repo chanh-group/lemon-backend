@@ -196,7 +196,7 @@ describe("CallService", () => {
     });
 
     const userService = {
-      findById: userFindByIdMock,
+      findSummaryById: userFindByIdMock,
     } as unknown as UserService;
 
     service = new CallService(callRepo, convRepo, cache, realtimeService, userService);

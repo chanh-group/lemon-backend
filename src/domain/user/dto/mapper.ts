@@ -1,7 +1,7 @@
-import type { User } from "../schema.js";
+import type { PublicUserProfile, UserProfile } from "../repository.js";
 import type { PublicUserResponse, UserResponseDto } from "./response.js";
 
-export function toPublicUserResponse(user: User): PublicUserResponse {
+export function toPublicUserResponse(user: PublicUserProfile): PublicUserResponse {
   return {
     id: user.id,
     username: user.username,
@@ -11,7 +11,7 @@ export function toPublicUserResponse(user: User): PublicUserResponse {
   };
 }
 
-export function toUserResponse(user: User): UserResponseDto {
+export function toUserResponse(user: UserProfile): UserResponseDto {
   return {
     id: user.id,
     email: user.email,

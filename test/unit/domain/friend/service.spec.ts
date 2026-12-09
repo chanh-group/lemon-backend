@@ -13,7 +13,10 @@ describe("FriendService", () => {
     deleteAcceptedPair: ReturnType<typeof vi.fn>;
     blockPair: ReturnType<typeof vi.fn>;
   };
-  let userRepo: { findById: ReturnType<typeof vi.fn> };
+  let userRepo: {
+    findIdentityById: ReturnType<typeof vi.fn>;
+    findSummaryById: ReturnType<typeof vi.fn>;
+  };
   let cache: { invalidateFeedsBestEffort: ReturnType<typeof vi.fn> };
   let service: FriendService;
 
@@ -31,12 +34,14 @@ describe("FriendService", () => {
       blockPair: vi.fn(),
     };
     userRepo = {
-      findById: vi.fn().mockImplementation(async (id: string) => ({
+      findSummaryById: vi.fn(),
+      findIdentityById: vi.fn().mockImplementation(async (id: string) => ({
         id,
         fullName: id === userId ? "Requester" : "Recipient",
         username: id === userId ? "requester" : "recipient",
       })),
     };
+    userRepo.findSummaryById = userRepo.findIdentityById;
     cache = { invalidateFeedsBestEffort: vi.fn().mockResolvedValue(undefined) };
     service = new FriendService(
       friendRepo as never,
@@ -49,8 +54,8 @@ describe("FriendService", () => {
   it("persists a request only after verifying the recipient", async () => {
     await service.sendRequest(userId, otherId);
 
-    expect(userRepo.findById).toHaveBeenCalledWith(otherId);
-    expect(userRepo.findById).toHaveBeenCalledWith(userId);
+    expect(userRepo.findIdentityById).toHaveBeenCalledWith(otherId);
+    expect(userRepo.findSummaryById).toHaveBeenCalledWith(userId);
     expect(friendRepo.createRequest).toHaveBeenCalledWith(userId, otherId);
   });
 

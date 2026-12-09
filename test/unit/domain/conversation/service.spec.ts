@@ -121,7 +121,7 @@ describe("ConversationService", () => {
     } as unknown as ConversationRepository;
 
     const mockUserRepo = {
-      findById: findUserByIdMock,
+      findIdentityById: findUserByIdMock,
       findByIds: findUsersByIdsMock,
     } as unknown as UserRepository;
 

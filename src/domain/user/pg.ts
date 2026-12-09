@@ -2,8 +2,14 @@ import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, asc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
-import type { UserRepository } from "./repository.js";
+import type {
+  UserRepository,
+  UserProfile,
+  UserLoginRecord,
+  PublicUserProfile,
+} from "./repository.js";
 import type { NewUser, User } from "./schema.js";
+import type { UserSummary } from "./dto/response.js";
 import { users } from "./schema.js";
 import { toCursorPage } from "../shared.js";
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "../pagination.constants.js";
@@ -37,46 +43,108 @@ function searchRank(user: Pick<User, "username" | "fullName">, query: string): n
   return USER_SEARCH_RANK_FALLBACK;
 }
 
+const summaryColumns = {
+  id: users.id,
+  username: users.username,
+  fullName: users.fullName,
+  avatarUrl: users.avatarUrl,
+};
+const publicColumns = { ...summaryColumns, bio: users.bio };
+const profileColumns = {
+  ...publicColumns,
+  email: users.email,
+  phone: users.phone,
+  emailVerifiedAt: users.emailVerifiedAt,
+  lastSeenAt: users.lastSeenAt,
+  createdAt: users.createdAt,
+  updatedAt: users.updatedAt,
+};
+
 @Injectable()
 export class UserPgRepository implements UserRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
 
-  async findById(id: string): Promise<User | null> {
+  async findById(id: string): Promise<UserProfile | null> {
     const [result] = await this.db
-      .select()
+      .select(profileColumns)
       .from(users)
       .where(and(eq(users.id, id), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByIds(ids: string[]): Promise<User[]> {
+  async findIdentityById(id: string): Promise<Pick<User, "id"> | null> {
+    const [result] = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findSummaryById(id: string): Promise<UserSummary | null> {
+    const [result] = await this.db
+      .select(summaryColumns)
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findPasswordById(id: string): Promise<Pick<User, "id" | "passwordHash"> | null> {
+    const [result] = await this.db
+      .select({ id: users.id, passwordHash: users.passwordHash })
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findByIds(ids: string[]): Promise<Pick<User, "id" | "isActive">[]> {
     if (ids.length === 0) return [];
     return this.db
-      .select()
+      .select({ id: users.id, isActive: users.isActive })
       .from(users)
       .where(and(inArray(users.id, [...new Set(ids)]), isNull(users.deletedAt)));
   }
 
-  async findByEmail(email: string): Promise<User | null> {
+  async findByEmail(email: string): Promise<Pick<User, "id"> | null> {
     const [result] = await this.db
-      .select()
+      .select({ id: users.id })
       .from(users)
       .where(and(eq(users.email, email.toLowerCase().trim()), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByUsername(username: string): Promise<User | null> {
+  async findByUsername(username: string): Promise<Pick<User, "id"> | null> {
     const [result] = await this.db
-      .select()
+      .select({ id: users.id })
       .from(users)
       .where(and(eq(users.username, username.toLowerCase().trim()), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByIdentifier(identifier: string): Promise<User | null> {
+  async findPublicByEmail(email: string): Promise<PublicUserProfile | null> {
+    const [result] = await this.db
+      .select(publicColumns)
+      .from(users)
+      .where(and(eq(users.email, email.toLowerCase().trim()), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findPublicByUsername(username: string): Promise<PublicUserProfile | null> {
+    const [result] = await this.db
+      .select(publicColumns)
+      .from(users)
+      .where(and(eq(users.username, username.toLowerCase().trim()), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findByIdentifier(identifier: string): Promise<UserLoginRecord | null> {
     const clean = identifier.toLowerCase().trim();
     const [result] = await this.db
-      .select()
+      .select({
+        ...profileColumns,
+        passwordHash: users.passwordHash,
+        isActive: users.isActive,
+        authVersion: users.authVersion,
+      })
       .from(users)
       .where(and(or(eq(users.email, clean), eq(users.username, clean)), isNull(users.deletedAt)));
     return result ?? null;
@@ -134,7 +202,7 @@ export class UserPgRepository implements UserRepository {
     );
   }
 
-  async create(data: NewUser): Promise<User> {
+  async create(data: NewUser): Promise<UserProfile> {
     const [result] = await this.db
       .insert(users)
       .values({
@@ -142,7 +210,7 @@ export class UserPgRepository implements UserRepository {
         email: data.email.toLowerCase().trim(),
         username: data.username.toLowerCase().trim(),
       })
-      .returning();
+      .returning(profileColumns);
     return result;
   }
 
@@ -163,12 +231,12 @@ export class UserPgRepository implements UserRepository {
   async updateProfile(
     id: string,
     data: Partial<Pick<User, "fullName" | "avatarUrl" | "bio" | "phone">>,
-  ): Promise<User | null> {
+  ): Promise<UserProfile | null> {
     const [result] = await this.db
       .update(users)
       .set({ ...data, updatedAt: sql`now()` })
       .where(and(eq(users.id, id), isNull(users.deletedAt)))
-      .returning();
+      .returning(profileColumns);
     return result ?? null;
   }
 

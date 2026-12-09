@@ -9,8 +9,13 @@ import { toUserResponse } from "./dto/mapper.js";
 import type { UserResponseDto, UserSummary } from "./dto/response.js";
 import type { CursorPage } from "../shared.js";
 import { USER_PROFILE_CACHE_INVALIDATOR, USER_REPOSITORY } from "./repository.js";
-import type { UserProfileCacheInvalidator, UserRepository } from "./repository.js";
-import type { User } from "./schema.js";
+import type {
+  UserProfileCacheInvalidator,
+  UserRepository,
+  UserProfile,
+  PublicUserProfile,
+  UserLoginRecord,
+} from "./repository.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { mapUniqueViolation } from "../../utils/errors/pg.js";
 import { parseSchemaIssues } from "../../utils/validation.js";
@@ -53,19 +58,23 @@ export class UserService {
     @Optional() @Inject(STORAGE_SERVICE) private readonly storage?: StorageService,
   ) {}
 
-  async findById(id: string): Promise<User | null> {
+  async findById(id: string): Promise<UserProfile | null> {
     return this.userRepo.findById(id);
   }
 
-  async findByEmail(email: string): Promise<User | null> {
-    return this.userRepo.findByEmail(email);
+  findSummaryById(id: string): Promise<UserSummary | null> {
+    return this.userRepo.findSummaryById(id);
   }
 
-  async findByUsername(username: string): Promise<User | null> {
-    return this.userRepo.findByUsername(username);
+  async findByEmail(email: string): Promise<PublicUserProfile | null> {
+    return this.userRepo.findPublicByEmail(email);
   }
 
-  async findByIdentifier(identifier: string): Promise<User | null> {
+  async findByUsername(username: string): Promise<PublicUserProfile | null> {
+    return this.userRepo.findPublicByUsername(username);
+  }
+
+  async findByIdentifier(identifier: string): Promise<UserLoginRecord | null> {
     return this.userRepo.findByIdentifier(identifier);
   }
 
@@ -79,7 +88,7 @@ export class UserService {
     return this.userRepo.search(query, field, excludeId, cursor, limit);
   }
 
-  async create(input: CreateUserInput): Promise<User> {
+  async create(input: CreateUserInput): Promise<UserProfile> {
     const parsed = createUserSchema.safeParse(input);
     if (!parsed.success) {
       throw BusinessError.validation(parseSchemaIssues(parsed.error.issues));

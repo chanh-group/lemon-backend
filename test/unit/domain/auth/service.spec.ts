@@ -12,7 +12,7 @@ import { SystemError } from "../../../../src/utils/errors/system.js";
 import type { AuthSessionRepository } from "../../../../src/domain/auth/repository.js";
 
 type MockUserRepo = {
-  findById: ReturnType<typeof vi.fn>;
+  findPasswordById: ReturnType<typeof vi.fn>;
   findByEmail: ReturnType<typeof vi.fn>;
   findByUsername: ReturnType<typeof vi.fn>;
   findByIdentifier: ReturnType<typeof vi.fn>;
@@ -112,7 +112,7 @@ describe("AuthService", () => {
     };
 
     mockUserRepo = {
-      findById: vi.fn().mockResolvedValue(mockUser),
+      findPasswordById: vi.fn().mockResolvedValue(mockUser),
       findByEmail: vi.fn(),
       findByUsername: vi.fn(),
       findByIdentifier: vi.fn(),
@@ -715,7 +715,7 @@ describe("AuthService", () => {
 
   describe("changePassword", () => {
     it("throws BusinessError USER_NOT_FOUND when user does not exist", async () => {
-      mockUserRepo.findById.mockResolvedValueOnce(null);
+      mockUserRepo.findPasswordById.mockResolvedValueOnce(null);
 
       await expectBusinessError(
         authService.changePassword("non-existent", {
@@ -727,7 +727,7 @@ describe("AuthService", () => {
     });
 
     it("throws BusinessError INVALID_OLD_PASSWORD when old password does not match", async () => {
-      mockUserRepo.findById.mockResolvedValueOnce(mockUser);
+      mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
 
       await expectBusinessError(
         authService.changePassword(mockUser.id, {
@@ -739,7 +739,7 @@ describe("AuthService", () => {
     });
 
     it("updates password and revokes all sessions when old password matches", async () => {
-      mockUserRepo.findById.mockResolvedValueOnce(mockUser);
+      mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
 
       await authService.changePassword(mockUser.id, {
         oldPassword: "MatKhau#123",
@@ -750,7 +750,7 @@ describe("AuthService", () => {
     });
 
     it("does not revoke sessions when the password update fails", async () => {
-      mockUserRepo.findById.mockResolvedValueOnce(mockUser);
+      mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
       vi.spyOn(authService, "hashPassword").mockResolvedValue("hash");
       const dbError = new Error("database unavailable");
       mockUserRepo.updatePasswordHash.mockRejectedValueOnce(dbError);

@@ -169,7 +169,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     let userName = userId;
     if (this.userService) {
-      const user = await this.userService.findById(userId);
+      const user = await this.userService.findSummaryById(userId);
       if (user?.fullName) userName = user.fullName;
       else if (user?.username) userName = user.username;
     }
@@ -275,7 +275,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     // Resolve caller summary for incoming modal
     let callerSummary = call.caller;
     if (!callerSummary && this.userService) {
-      const user = await this.userService.findById(callerId);
+      const user = await this.userService.findSummaryById(callerId);
       if (user) {
         callerSummary = {
           id: user.id,
@@ -333,8 +333,8 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     let callerName = updated.callerId;
     if (this.userService) {
       const [calleeUser, callerUser] = await Promise.all([
-        this.userService.findById(calleeId),
-        this.userService.findById(updated.callerId),
+        this.userService.findSummaryById(calleeId),
+        this.userService.findSummaryById(updated.callerId),
       ]);
       if (calleeUser?.fullName) calleeName = calleeUser.fullName;
       else if (calleeUser?.username) calleeName = calleeUser.username;

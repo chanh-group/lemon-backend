@@ -440,7 +440,7 @@ export class AuthService {
   }
 
   async changePassword(userId: string, input: ChangePasswordDto): Promise<void> {
-    const user = await this.userRepo.findById(userId);
+    const user = await this.userRepo.findPasswordById(userId);
     if (!user) {
       throw new BusinessError("USER_NOT_FOUND");
     }

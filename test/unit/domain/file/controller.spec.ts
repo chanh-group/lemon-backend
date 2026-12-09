@@ -33,7 +33,7 @@ describe("FileController", () => {
     controller = new FileController(
       { presign: presignMock } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       { updateGroupAvatar: vi.fn() } as unknown as ConversationService,
     );
   });
@@ -54,19 +54,21 @@ describe("FileController", () => {
     const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
     const downloadUrl = "https://s3.example/signed-avatar";
     const getAvatarDownloadUrl = vi.fn().mockResolvedValue(downloadUrl);
-    const findById = vi.fn().mockResolvedValue({ avatarUrl: "https://api.example.com/avatar" });
+    const findSummaryById = vi
+      .fn()
+      .mockResolvedValue({ avatarUrl: "https://api.example.com/avatar" });
     const redirect = vi.fn();
     const c = new FileController(
       { getAvatarDownloadUrl } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById } as unknown as UserService,
+      { findSummaryById } as unknown as UserService,
       { updateGroupAvatar: vi.fn() } as unknown as ConversationService,
     );
     const response = { redirect } as unknown as Response;
 
     await c.getAvatar(userId, fileName, response);
 
-    expect(findById).toHaveBeenCalledWith(userId);
+    expect(findSummaryById).toHaveBeenCalledWith(userId);
     expect(getAvatarDownloadUrl).toHaveBeenCalledWith(
       userId,
       fileName,
@@ -94,7 +96,7 @@ describe("FileController", () => {
     const c = new FileController(
       { uploadGroupAvatar, deleteGroupAvatarObject } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       { getById, updateGroupAvatar } as unknown as ConversationService,
     );
 
@@ -120,7 +122,7 @@ describe("FileController", () => {
         deleteGroupAvatarObject,
       } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       {
         getById,
         updateGroupAvatar: vi.fn().mockResolvedValue(undefined),
@@ -152,7 +154,7 @@ describe("FileController", () => {
         deleteGroupAvatarObject,
       } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       {
         getById,
         updateGroupAvatar: vi.fn().mockRejectedValue(new Error("write uncertain")),
@@ -184,7 +186,7 @@ describe("FileController", () => {
         deleteGroupAvatarObject,
       } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       {
         getById,
         updateGroupAvatar: vi.fn().mockRejectedValue(new Error("commit response lost")),
@@ -216,7 +218,7 @@ describe("FileController", () => {
     const c = new FileController(
       { getGroupAvatar } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       { updateGroupAvatar: vi.fn() } as unknown as ConversationService,
     );
 
@@ -239,7 +241,7 @@ describe("FileController", () => {
     const c = new FileController(
       { presign: presignMock, upload: uploadMock } as unknown as FileService,
       new MemoryRateLimiter(),
-      { findById: vi.fn() } as unknown as UserService,
+      { findSummaryById: vi.fn() } as unknown as UserService,
       { updateGroupAvatar: vi.fn() } as unknown as ConversationService,
     );
 
@@ -290,7 +292,7 @@ describe("FileController", () => {
               getAvatarDownloadUrl: vi.fn(),
             } as unknown as FileService,
           },
-          { provide: UserService, useValue: { findById: vi.fn() } },
+          { provide: UserService, useValue: { findSummaryById: vi.fn() } },
           { provide: ConversationService, useValue: { updateGroupAvatar: vi.fn() } },
           { provide: RATE_LIMITER, useValue: new MemoryRateLimiter() },
         ],
