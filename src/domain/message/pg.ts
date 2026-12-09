@@ -1,3 +1,4 @@
+import { lockConversationForWrite, lockParticipantForWrite } from "./write-locks.pg.js";
 import {
   queueCleanupCandidates as queueCleanupCandidatesInDb,
   claimCleanupJobs as claimCleanupJobsInDb,
@@ -257,24 +258,20 @@ export class MessagePgRepository implements MessageRepository {
   }): Promise<CreatedMessageResult> {
     try {
       return await this.db.transaction(async (tx) => {
-        const [conversation] = await tx
-          .select({ kind: conversations.kind })
-          .from(conversations)
-          .where(eq(conversations.id, messageData.conversationId))
-          .for("update")
-          .limit(1);
+        const conversation = await lockConversationForWrite(
+          tx,
+          messageData.conversationId,
+          { kind: conversations.kind },
+          { mode: "update", activeOnly: false },
+        );
         if (!conversation) throw new BusinessError("CONVERSATION_NOT_FOUND");
-        const [participant] = await tx
-          .select({ leftAt: conversationParticipants.leftAt })
-          .from(conversationParticipants)
-          .where(
-            and(
-              eq(conversationParticipants.conversationId, messageData.conversationId),
-              eq(conversationParticipants.userId, messageData.senderId),
-            ),
-          )
-          .for("share")
-          .limit(1);
+        const participant = await lockParticipantForWrite(
+          tx,
+          messageData.conversationId,
+          messageData.senderId,
+          { leftAt: conversationParticipants.leftAt },
+          { activeOnly: false },
+        );
         if (!participant || participant.leftAt) throw new BusinessError("NOT_PARTICIPANT");
         if (messageData.requiredFriendship) {
           const [userLow, userHigh] = [
@@ -895,32 +892,27 @@ export class MessagePgRepository implements MessageRepository {
       const message = live ?? tombstone;
       if (!message) throw new BusinessError("MESSAGE_NOT_FOUND");
 
-      const [conversation] = await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(and(eq(conversations.id, message.conversationId), isNull(conversations.deletedAt)))
-        .for("update")
-        .limit(1);
+      const conversation = await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update", activeOnly: true },
+      );
       if (!conversation) throw new BusinessError("MESSAGE_NOT_FOUND");
-      const [participant] = await tx
-        .select({
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        userId,
+        {
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
           historyBoundaryCreatedAt: sql<
             string | null
           >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
           historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
           joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
-        })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, userId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+        },
+        { activeOnly: true },
+      );
       if (!participant) throw new BusinessError("MESSAGE_NOT_FOUND");
 
       // A revoke may replace the live row with a tombstone while this transaction
@@ -1204,24 +1196,19 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messages.id, messageId))
         .limit(1);
       if (!message) return null;
-      await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(eq(conversations.id, message.conversationId))
-        .for("update")
-        .limit(1);
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update" },
+      );
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [updated] = await tx
@@ -1282,24 +1269,19 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messages.id, messageId))
         .limit(1);
       if (!message) return null;
-      await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(eq(conversations.id, message.conversationId))
-        .for("update")
-        .limit(1);
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update" },
+      );
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [deleted] = await tx
@@ -1487,25 +1469,20 @@ export class MessagePgRepository implements MessageRepository {
         return prior ? revokedMessage(prior) : null;
       }
 
-      const [conversation] = await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(and(eq(conversations.id, initial.conversationId), isNull(conversations.deletedAt)))
-        .for("update")
-        .limit(1);
+      const conversation = await lockConversationForWrite(
+        tx,
+        initial.conversationId,
+        { id: conversations.id },
+        { mode: "update", activeOnly: true },
+      );
       if (!conversation) return null;
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, initial.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      const participant = await lockParticipantForWrite(
+        tx,
+        initial.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [message] = await tx
@@ -1683,12 +1660,12 @@ export class MessagePgRepository implements MessageRepository {
 
     // Match hide/revoke and group membership lock order. Check visibility in a
     // later statement so it sees any hide that committed while waiting here.
-    const [conversation] = await tx
-      .select({ kind: conversations.kind })
-      .from(conversations)
-      .where(and(eq(conversations.id, conversationId), isNull(conversations.deletedAt)))
-      .for("share")
-      .limit(1);
+    const conversation = await lockConversationForWrite(
+      tx,
+      conversationId,
+      { kind: conversations.kind },
+      { mode: "share", activeOnly: true },
+    );
     if (!conversation) throw new BusinessError("NOT_PARTICIPANT");
 
     const ownActiveMembership = and(
@@ -1696,12 +1673,9 @@ export class MessagePgRepository implements MessageRepository {
       eq(conversationParticipants.userId, userId),
       isNull(conversationParticipants.leftAt),
     );
-    const [participant] = await tx
-      .select({ userId: conversationParticipants.userId })
-      .from(conversationParticipants)
-      .where(ownActiveMembership)
-      .for("share")
-      .limit(1);
+    const participant = await lockParticipantForWrite(tx, conversationId, userId, {
+      userId: conversationParticipants.userId,
+    });
     if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
     const directPartnerId =
