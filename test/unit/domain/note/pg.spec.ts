@@ -138,7 +138,15 @@ describe("NotePgRepository.findActiveFeedByUserIds", () => {
     await expect(repo.findActiveFeedByUserIds([userId])).resolves.toEqual([row]);
     expect(selectMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        note: notes,
+        note: {
+          id: notes.id,
+          userId: notes.userId,
+          content: notes.content,
+          background: notes.background,
+          createdAt: notes.createdAt,
+          updatedAt: notes.updatedAt,
+          expiresAt: notes.expiresAt,
+        },
         user: expect.objectContaining({ id: expect.anything() }),
       }),
     );

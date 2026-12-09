@@ -1,4 +1,5 @@
 import type { Story } from "../schema.js";
+import type { StoryFeedItem } from "../repository.js";
 import type { UserSummary } from "../../user/dto/response.js";
 import type { StoryReactionKind } from "../constants.js";
 import { isUuid } from "../../shared.js";
@@ -18,7 +19,7 @@ export function toStoryPreview(story: Story): StoryPreview {
 }
 
 export function toStoryItemResponse(
-  story: Story,
+  story: StoryFeedItem,
   hasViewed?: boolean,
   myReaction?: string | null,
   reactionsCount?: number,
@@ -68,7 +69,7 @@ export function reviveUserStoryFeed(feed: UserStoryFeedResponse[]): UserStoryFee
 
 export function groupStoriesByUser(
   usersMap: Map<string, UserSummary>,
-  stories: Story[],
+  stories: StoryFeedItem[],
   viewedStoryIds: Set<string>,
   userReactionsMap?: Map<string, { emoji: string; kind: StoryReactionKind } | string>,
 ): UserStoryFeedResponse[] {

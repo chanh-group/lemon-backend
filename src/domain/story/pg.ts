@@ -5,7 +5,6 @@ import {
   asc,
   desc,
   eq,
-  getTableColumns,
   gt,
   gte,
   inArray,
@@ -38,6 +37,7 @@ import type {
   PurgeableStory,
   StoryReactionResult,
   StoryRepository,
+  StoryFeedItem,
   UserReactionDetail,
   UserStorySettingsValues,
 } from "./repository.js";
@@ -54,6 +54,31 @@ import { BusinessError } from "../../utils/errors/business.js";
 import { STORY_TTL_MS } from "../../utils/cache/constants.js";
 import { canonicalPair, isUuid, toCursorPage, type CursorPage } from "../shared.js";
 import { decodeReactionCursor, encodeReactionCursor, toStoryItemResponse } from "./dto/mapper.js";
+
+// Full model is required for permission checks, storage accounting and mutations.
+const storyColumns = {
+  id: stories.id,
+  userId: stories.userId,
+  kind: stories.kind,
+  bucket: stories.bucket,
+  objectKey: stories.objectKey,
+  mimeType: stories.mimeType,
+  mediaSizeBytes: stories.mediaSizeBytes,
+  width: stories.width,
+  height: stories.height,
+  durationMs: stories.durationMs,
+  caption: stories.caption,
+  background: stories.background,
+  allowReplies: stories.allowReplies,
+  allowReactions: stories.allowReactions,
+  audienceMode: stories.audienceMode,
+  createdAt: stories.createdAt,
+  expiresAt: stories.expiresAt,
+  deletedAt: stories.deletedAt,
+  archivedAt: stories.archivedAt,
+};
+
+const { mediaSizeBytes: _mediaSizeBytes, deletedAt: _deletedAt, ...feedColumns } = storyColumns;
 
 @Injectable()
 export class StoryPgRepository implements StoryRepository {
@@ -85,7 +110,7 @@ export class StoryPgRepository implements StoryRepository {
           ...data,
           expiresAt: sql`now() + ${STORY_TTL_MS} * interval '1 millisecond'`,
         })
-        .returning();
+        .returning(storyColumns);
       if (data.audienceMode !== "ALL_FRIENDS" && audienceUserIds && audienceUserIds.length > 0) {
         await tx.insert(storyAudiences).values(
           audienceUserIds.map((userId) => ({
@@ -144,7 +169,7 @@ export class StoryPgRepository implements StoryRepository {
 
   async findById(id: string): Promise<Story | null> {
     const [story] = await this.db
-      .select()
+      .select(storyColumns)
       .from(stories)
       .where(and(eq(stories.id, id), isNull(stories.deletedAt)));
     return story ?? null;
@@ -153,7 +178,7 @@ export class StoryPgRepository implements StoryRepository {
   async findViewableByIds(ids: string[], viewerId: string): Promise<Story[]> {
     if (ids.length === 0 || !viewerId) return [];
     return this.db
-      .select()
+      .select(storyColumns)
       .from(stories)
       .where(
         and(
@@ -182,13 +207,13 @@ export class StoryPgRepository implements StoryRepository {
           isNull(stories.archivedAt),
         ),
       )
-      .returning();
+      .returning(storyColumns);
     return story ?? null;
   }
 
   async findActiveById(id: string): Promise<Story | null> {
     const [story] = await this.db
-      .select()
+      .select(storyColumns)
       .from(stories)
       .where(
         and(
@@ -201,7 +226,7 @@ export class StoryPgRepository implements StoryRepository {
     return story ?? null;
   }
 
-  async findActiveByUserIds(userIds: string[], viewerId?: string): Promise<Story[]> {
+  async findActiveByUserIds(userIds: string[], viewerId?: string): Promise<StoryFeedItem[]> {
     if (userIds.length === 0) return [];
 
     const conditions = [
@@ -246,7 +271,7 @@ export class StoryPgRepository implements StoryRepository {
     // decide which rows are eligible before the cap is applied.
     const rankedStories = this.db
       .select({
-        ...getTableColumns(stories),
+        ...feedColumns,
         feedRank:
           sql<number>`row_number() over (partition by ${stories.userId} order by ${stories.createdAt} desc)`.as(
             "feed_rank",
@@ -257,7 +282,26 @@ export class StoryPgRepository implements StoryRepository {
       .as("ranked_stories");
 
     const rows = await this.db
-      .select()
+      .select({
+        id: rankedStories.id,
+        userId: rankedStories.userId,
+        kind: rankedStories.kind,
+        bucket: rankedStories.bucket,
+        objectKey: rankedStories.objectKey,
+        mimeType: rankedStories.mimeType,
+        width: rankedStories.width,
+        height: rankedStories.height,
+        durationMs: rankedStories.durationMs,
+        caption: rankedStories.caption,
+        background: rankedStories.background,
+        allowReplies: rankedStories.allowReplies,
+        allowReactions: rankedStories.allowReactions,
+        audienceMode: rankedStories.audienceMode,
+        createdAt: rankedStories.createdAt,
+        expiresAt: rankedStories.expiresAt,
+        archivedAt: rankedStories.archivedAt,
+        feedRank: rankedStories.feedRank,
+      })
       .from(rankedStories)
       .where(sql`feed_rank <= ${STORY_FEED_MAX_PER_AUTHOR}`)
       .orderBy(sql`created_at`);
@@ -797,7 +841,7 @@ export class StoryPgRepository implements StoryRepository {
     }
 
     const rows = await this.db
-      .select()
+      .select(feedColumns)
       .from(stories)
       .where(and(...conditions))
       .orderBy(desc(stories.createdAt), desc(stories.id))
