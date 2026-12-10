@@ -43,8 +43,8 @@ describe.skipIf(!url)("password transaction with PostgreSQL", () => {
       ).toEqual({ password_hash: "old", auth_version: "0" });
       expect((await client.query("SELECT count(*) FROM auth_sessions")).rows[0].count).toBe("1");
       await client.query("DROP TRIGGER block_delete ON auth_sessions");
-      expect(await repo.updatePasswordHash(user, "new", "old")).toBe(true);
-      expect(await repo.updatePasswordHash(user, "another", "old")).toBe(false);
+      expect(await repo.updatePasswordHash(user, "new", "old")).toBe(0);
+      expect(await repo.updatePasswordHash(user, "another", "old")).toBe(null);
       expect(
         (await client.query("SELECT password_hash, auth_version FROM users WHERE id = $1", [user]))
           .rows[0],
