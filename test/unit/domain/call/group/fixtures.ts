@@ -26,6 +26,7 @@ export function callData(now = new Date()): GroupCallData {
     joinedAt: null,
     leftAt: null,
     joinAttemptId: userId === ids.caller ? ids.attempt : null,
+    reconnectExpiresAt: null,
     user: { ...caller, id: userId },
     membership: "ACTIVE" as const,
   }));

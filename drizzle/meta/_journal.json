@@ -260,6 +260,13 @@
       "when": 1796722981974,
       "tag": "0036_group_call_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796878344475,
+      "tag": "0037_group_call_reconnect_deadline",
+      "breakpoints": true
     }
   ]
 }

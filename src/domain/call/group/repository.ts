@@ -21,7 +21,6 @@ export interface GroupCallData {
 }
 export interface GroupTiming {
   now: Date;
-  graceDeadlines: ReadonlyMap<string, number>;
 }
 export type GroupCommand =
   | { type: "join"; userId: string; attemptId: string; previousAttemptId: string | null }

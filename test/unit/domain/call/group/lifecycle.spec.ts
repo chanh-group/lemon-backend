@@ -1,4 +1,5 @@
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
+import { SystemError } from "../../../../../src/utils/errors/system.js";
 import {
   chooseGroupHost,
   groupBusyOwner,
@@ -9,7 +10,7 @@ import { callData, joinedData, ids } from "./fixtures.js";
 
 describe("group call lifecycle", () => {
   const now = new Date("2026-12-08T10:00:00Z");
-  const timing = { now, graceDeadlines: new Map<string, number>() };
+  const timing = { now };
 
   it("chooses the earliest joined active member and uses userId to break ties", () => {
     const data = joinedData(now);
@@ -149,17 +150,17 @@ describe("group call lifecycle", () => {
     const data = joinedData(now);
     data.participants[0]!.state = "RECONNECTING";
     data.participants[2]!.state = "LEFT";
-    const grace = new Map([[ids.attempt, now.getTime() + 15_000]]);
+    data.participants[0]!.reconnectExpiresAt = new Date(now.getTime() + 15_000);
     const waiting = reduceGroupCall(
       data,
       { type: "expire", phase: "grace", userId: ids.caller, attemptId: ids.attempt },
-      { now, graceDeadlines: grace },
+      { now },
     );
     expect(waiting.call.status).toBe("GROUP_ACTIVE");
     const ended = reduceGroupCall(
       data,
       { type: "expire", phase: "grace", userId: ids.caller, attemptId: ids.attempt },
-      { now: new Date(now.getTime() + 15_000), graceDeadlines: grace },
+      { now: new Date(now.getTime() + 15_000) },
     );
     expect(ended.call.endReason).toBe("INSUFFICIENT_PARTICIPANTS");
   });
@@ -178,14 +179,62 @@ describe("group call lifecycle", () => {
     });
   });
 
+  it("does not extend the persisted reconnect deadline for repeated media notifications", () => {
+    const data = joinedData(now);
+    const command = {
+      type: "media",
+      userId: ids.caller,
+      attemptId: ids.attempt,
+      state: "RECONNECTING",
+    } as const;
+    const first = reduceGroupCall(data, command, timing);
+    const after = reduceGroupCall({ ...data, ...first }, command, {
+      now: new Date(now.getTime() + 5_000),
+    });
+    expect(after.participants[0]!.reconnectExpiresAt).toEqual(new Date(now.getTime() + 15_000));
+  });
+
+  it("ignores expired grace callbacks for a joined user or a newer attempt", () => {
+    const data = joinedData(now);
+    const command = {
+      type: "expire",
+      phase: "grace",
+      userId: ids.caller,
+      attemptId: ids.attempt,
+    } as const;
+    const later = { now: new Date(now.getTime() + 16_000) };
+    expect(reduceGroupCall(data, command, later).participants[0]!.state).toBe("JOINED");
+    data.participants[0]!.state = "RECONNECTING";
+    data.participants[0]!.joinAttemptId = ids.message;
+    data.participants[0]!.reconnectExpiresAt = new Date(now.getTime() + 30_000);
+    expect(reduceGroupCall(data, command, later).participants[0]).toMatchObject({
+      state: "RECONNECTING",
+      joinAttemptId: ids.message,
+      isHost: true,
+    });
+  });
+
+  it("fails on a missing reconnect deadline instead of interpreting it as expired", () => {
+    const data = joinedData(now);
+    data.participants[0]!.state = "RECONNECTING";
+    expect(() => groupDeadlines(data)).toThrow(SystemError);
+    expect(() =>
+      reduceGroupCall(
+        data,
+        { type: "expire", phase: "grace", userId: ids.caller, attemptId: ids.attempt },
+        timing,
+      ),
+    ).toThrow(SystemError);
+  });
+
   it("keeps owner identity scoped to both call and attempt", () => {
     expect(groupBusyOwner(ids.call, ids.attempt)).toBe(`${ids.call}:${ids.attempt}`);
     const data = callData(now);
-    expect(groupDeadlines(data, new Map()).map((deadline) => deadline.key)).toEqual([
+    expect(groupDeadlines(data).map((deadline) => deadline.key)).toEqual([
       "ring",
       `join:${ids.attempt}`,
     ]);
     data.call.status = "COMPLETED";
-    expect(groupDeadlines(data, new Map())).toEqual([]);
+    expect(groupDeadlines(data)).toEqual([]);
   });
 });

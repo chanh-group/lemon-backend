@@ -8,7 +8,6 @@ function participantEvent(
   realtime: RealtimeService,
   change: GroupChange,
   member: GroupMember,
-  graces: ReadonlyMap<string, number>,
 ): void {
   const previous = change.before.participants.find((row) => row.userId === member.userId);
   if (previous?.state === member.state && previous.joinAttemptId === member.joinAttemptId) return;
@@ -58,12 +57,12 @@ function participantEvent(
     const attempt = { ...data, joinAttemptId: member.joinAttemptId };
     if (member.state === "ACCEPTED")
       realtime.emitGroupCallEvent(REALTIME_EVENTS.CALL_PARTICIPANT_ACCEPTED, attempt, []);
-    else if (member.state === "RECONNECTING")
+    else if (member.state === "RECONNECTING" && member.reconnectExpiresAt)
       realtime.emitGroupCallEvent(
         REALTIME_EVENTS.CALL_PARTICIPANT_RECONNECTING,
         {
           ...attempt,
-          reconnectExpiresAt: new Date(graces.get(member.joinAttemptId) ?? Date.now()),
+          reconnectExpiresAt: member.reconnectExpiresAt,
         },
         [],
       );
@@ -78,11 +77,7 @@ function participantEvent(
   }
 }
 
-export function emitGroupChange(
-  realtime: RealtimeService,
-  change: GroupChange,
-  graces: ReadonlyMap<string, number>,
-): void {
+export function emitGroupChange(realtime: RealtimeService, change: GroupChange): void {
   if (change.outcome === "UNCHANGED") return;
   const { before, after } = change;
   const summary = groupSummary(after);
@@ -101,7 +96,7 @@ export function emitGroupChange(
       after.liveUserIds,
     );
   else if (after.call.status !== "COMPLETED" || change.command.type === "revoke")
-    for (const member of after.participants) participantEvent(realtime, change, member, graces);
+    for (const member of after.participants) participantEvent(realtime, change, member);
   const previousHostId = before.participants.find((member) => member.isHost)?.userId ?? null;
   if (summary.hostUserId && previousHostId !== summary.hostUserId)
     realtime.emitGroupCallEvent(

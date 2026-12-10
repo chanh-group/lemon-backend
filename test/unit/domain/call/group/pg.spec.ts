@@ -4,7 +4,7 @@ import type { DrizzleDb } from "../../../../../src/configs/database.js";
 import { GroupCallPgRepository } from "../../../../../src/domain/call/group/pg.js";
 import { SystemError } from "../../../../../src/utils/errors/system.js";
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
-import { callData, ids } from "./fixtures.js";
+import { callData, joinedData, ids } from "./fixtures.js";
 
 interface Query extends Promise<unknown[]> {
   from(table: unknown): Query;
@@ -46,7 +46,7 @@ function boundary(selectRows: unknown[][] = []) {
   const update = vi.fn(() => ({
     set: vi.fn(() => ({ where: vi.fn().mockResolvedValue({ rowCount: 1 }) })),
   }));
-  const execute = vi.fn().mockResolvedValue({ rows: [] });
+  const execute = vi.fn(async (_query: SQL) => ({ rows: [] }));
   const tx = { select, insert, update, execute };
   const transaction = vi.fn(async (action: (value: typeof tx) => Promise<unknown>) => action(tx));
   return {
@@ -168,7 +168,7 @@ describe("GroupCallPgRepository", () => {
     const result = await new GroupCallPgRepository(io.db).mutate(
       ids.call,
       { type: "media", userId: ids.caller, attemptId: ids.attempt, state: "CONNECTED" },
-      { now: new Date(), graceDeadlines: new Map() },
+      { now: new Date() },
     );
     expect(result.outcome).toBe("CHANGED");
     expect(result.after.joinedCount).toBe(1);
@@ -189,11 +189,49 @@ describe("GroupCallPgRepository", () => {
     const result = await new GroupCallPgRepository(io.db).mutate(
       ids.call,
       { type: "join", userId: ids.caller, attemptId: ids.attempt, previousAttemptId: null },
-      { now: new Date(), graceDeadlines: new Map() },
+      { now: new Date() },
     );
     expect(result.outcome).toBe("UNCHANGED");
     expect(io.execute).not.toHaveBeenCalled();
   });
+
+  it.each(["RECONNECTING", "CONNECTED"] as const)(
+    "writes the reconnect deadline together with media state for %s",
+    async (state) => {
+      const now = new Date();
+      const before = joinedData(now);
+      const after = joinedData(now);
+      const deadline = new Date(now.getTime() + 15_000);
+      if (state === "CONNECTED") {
+        before.participants[0]!.state = "RECONNECTING";
+        before.participants[0]!.reconnectExpiresAt = deadline;
+      } else {
+        after.participants[0]!.state = "RECONNECTING";
+        after.participants[0]!.reconnectExpiresAt = deadline;
+      }
+      const io = boundary([
+        [{ conversationId: ids.conversation }],
+        [],
+        [],
+        [],
+        ...readRows(before),
+        ...readRows(after),
+      ]);
+      const result = await new GroupCallPgRepository(io.db).mutate(
+        ids.call,
+        { type: "media", userId: ids.caller, attemptId: ids.attempt, state },
+        { now },
+      );
+      expect(result.after.participants[0]!.reconnectExpiresAt).toEqual(
+        state === "CONNECTED" ? null : deadline,
+      );
+      const write = new PgDialect().sqlToQuery(io.execute.mock.calls[0]![0]);
+      expect(write.sql).toContain("state = patch.state");
+      expect(write.sql).toContain("reconnect_expires_at = patch.reconnect_expires_at");
+      expect(write.params.at(-2)).toEqual(state === "CONNECTED" ? null : deadline);
+      expect(io.transaction).toHaveBeenCalledOnce();
+    },
+  );
 
   it("paginates the combined calls table before hydrating any group roster", async () => {
     const data = callData();

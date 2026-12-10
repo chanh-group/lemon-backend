@@ -33,7 +33,6 @@ export function groupSummary(data: GroupCallData) {
 export function groupSnapshot(
   data: GroupCallData,
   userId: string,
-  graceDeadlines: ReadonlyMap<string, number>,
   mode: "snapshot" | "history" = "snapshot",
 ) {
   const mine = data.participants.find((member) => member.userId === userId);
@@ -72,8 +71,8 @@ export function groupSnapshot(
     ...(data.call.status !== "COMPLETED" && mine.state === "INVITED"
       ? { ringExpiresAt: new Date(data.call.startedAt.getTime() + CALL_RING_TIMEOUT_MS) }
       : {}),
-    ...(mine.joinAttemptId && graceDeadlines.has(mine.joinAttemptId)
-      ? { reconnectExpiresAt: new Date(graceDeadlines.get(mine.joinAttemptId)!) }
+    ...(mine.state === "RECONNECTING" && mine.reconnectExpiresAt
+      ? { reconnectExpiresAt: mine.reconnectExpiresAt }
       : {}),
   });
 }

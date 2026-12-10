@@ -1,4 +1,5 @@
 import { BusinessError } from "../../../utils/errors/business.js";
+import { SystemError } from "../../../utils/errors/system.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
   CALL_DISCONNECT_GRACE_MS,
@@ -41,8 +42,14 @@ export function hasGroupGrace(member: GroupMember, timing: GroupTiming): boolean
     member.state === "RECONNECTING" &&
     member.membership === "ACTIVE" &&
     member.joinAttemptId !== null &&
-    (timing.graceDeadlines.get(member.joinAttemptId) ?? 0) > timing.now.getTime()
+    reconnectDeadline(member).getTime() > timing.now.getTime()
   );
+}
+
+function reconnectDeadline(member: GroupMember): Date {
+  if (!member.reconnectExpiresAt)
+    throw new SystemError("database", "Reconnecting group participant has no deadline");
+  return member.reconnectExpiresAt;
 }
 
 interface Draft {
@@ -59,6 +66,7 @@ function finish(draft: Draft, reason: string, now: Date): void {
     : 0;
   for (const member of draft.participants) {
     member.isHost = false;
+    member.reconnectExpiresAt = null;
     if (GROUP_BUSY_STATES.has(member.state)) {
       member.state = "LEFT";
       member.leftAt = now;
@@ -69,6 +77,7 @@ function finish(draft: Draft, reason: string, now: Date): void {
 function failAttempt(member: GroupMember, now: Date): void {
   member.state = member.joinedAt === null ? "MISSED" : "LEFT";
   member.leftAt = now;
+  member.reconnectExpiresAt = null;
 }
 
 function join(
@@ -86,6 +95,7 @@ function join(
   member.joinAttemptId = command.attemptId;
   member.acceptedAt = now;
   member.leftAt = null;
+  member.reconnectExpiresAt = null;
 }
 
 function media(
@@ -105,12 +115,19 @@ function media(
       member.joinedAt = now;
     }
   } else if (member.state === "JOINED") {
-    if (command.state !== "CONNECTED") member.state = "RECONNECTING";
+    if (command.state !== "CONNECTED") {
+      member.state = "RECONNECTING";
+      member.reconnectExpiresAt = new Date(now.getTime() + CALL_DISCONNECT_GRACE_MS);
+    }
   } else if (member.state === "RECONNECTING") {
     if (!hasGroupGrace(member, timing)) {
       member.state = "LEFT";
       member.leftAt = now;
-    } else if (command.state === "CONNECTED") member.state = "JOINED";
+      member.reconnectExpiresAt = null;
+    } else if (command.state === "CONNECTED") {
+      member.state = "JOINED";
+      member.reconnectExpiresAt = null;
+    }
   } else if (command.state !== "DISCONNECTED") throw new BusinessError("CALL_INVALID_STATE");
 }
 
@@ -153,6 +170,7 @@ function expire(
     ) {
       member.state = "LEFT";
       member.leftAt = now;
+      member.reconnectExpiresAt = null;
     }
   }
 }
@@ -166,6 +184,7 @@ function apply(draft: Draft, command: GroupCommand, timing: GroupTiming): void {
       if (command.userIds.includes(member.userId)) {
         member.state = "LEFT";
         member.leftAt = timing.now;
+        member.reconnectExpiresAt = null;
       }
     return;
   }
@@ -187,6 +206,7 @@ function apply(draft: Draft, command: GroupCommand, timing: GroupTiming): void {
     if (GROUP_BUSY_STATES.has(member.state)) {
       member.state = "LEFT";
       member.leftAt = timing.now;
+      member.reconnectExpiresAt = null;
     }
   } else {
     if (!member.isHost) throw new BusinessError("FORBIDDEN");
@@ -220,21 +240,12 @@ function settle(draft: Draft, previous: GroupCallData, timing: GroupTiming): voi
     draft.call.status = "GROUP_ACTIVE";
     draft.call.answeredAt ??= timing.now;
   }
-  // A newly reconnecting participant has a fixed grace deadline set after commit.
-  const grace = draft.participants.some(
-    (member) =>
-      hasGroupGrace(member, timing) ||
-      (member.state === "RECONNECTING" &&
-        previous.participants.find((p) => p.userId === member.userId)?.state === "JOINED"),
-  );
+  const grace = draft.participants.some((member) => hasGroupGrace(member, timing));
   if (draft.call.status === "GROUP_ACTIVE" && joinedCount < GROUP_CALL_MIN_MEMBERS && !grace)
     return finish(draft, "INSUFFICIENT_PARTICIPANTS", timing.now);
   const keepHost =
     host?.membership === "ACTIVE" &&
-    (host.state === "JOINED" ||
-      hasGroupGrace(host, timing) ||
-      (host.state === "RECONNECTING" && oldHost?.state === "JOINED") ||
-      draft.call.status === "GROUP_INIT");
+    (host.state === "JOINED" || hasGroupGrace(host, timing) || draft.call.status === "GROUP_INIT");
   const nextHost = keepHost ? host.userId : chooseGroupHost(draft.participants);
   for (const member of draft.participants) member.isHost = member.userId === nextHost;
 }
@@ -264,7 +275,7 @@ export function reduceGroupCall(
   return draft;
 }
 
-export function groupDeadlines(data: GroupCallData, graceDeadlines: ReadonlyMap<string, number>) {
+export function groupDeadlines(data: GroupCallData) {
   const deadlines: Array<{
     key: string;
     at: number;
@@ -301,12 +312,10 @@ export function groupDeadlines(data: GroupCallData, graceDeadlines: ReadonlyMap<
       });
     if (member.state === "RECONNECTING")
       deadlines.push({
-        key: `grace:${member.joinAttemptId}`,
-        at: graceDeadlines.get(member.joinAttemptId) ?? 0,
+        key: `grace:${member.joinAttemptId}:${reconnectDeadline(member).getTime()}`,
+        at: reconnectDeadline(member).getTime(),
         command: { ...command, phase: "grace" },
       });
   }
   return deadlines;
 }
-
-export const GROUP_GRACE_MS = CALL_DISCONNECT_GRACE_MS;

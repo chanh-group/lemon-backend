@@ -23,7 +23,7 @@ import {
   GROUP_CALL_CLEANUP_RETRY_MS,
   GROUP_CALL_LOCK_BUFFER_SECONDS,
 } from "../constants.js";
-import { GROUP_BUSY_STATES, GROUP_GRACE_MS, groupBusyOwner, groupDeadlines } from "./lifecycle.js";
+import { GROUP_BUSY_STATES, groupBusyOwner, groupDeadlines } from "./lifecycle.js";
 import { LiveKitMediaService } from "../media.js";
 import { emitGroupChange } from "./events.js";
 import { directHistory, groupSnapshot } from "./mapper.js";
@@ -59,7 +59,6 @@ export class GroupCallService
     OnApplicationShutdown
 {
   private readonly logger = new Logger(GroupCallService.name);
-  private readonly graceDeadlines = new Map<string, number>();
   private readonly sockets = new Map<string, string>();
   private readonly bindings = new Map<string, SocketBinding>();
   private readonly queues = new Map<string, Promise<void>>();
@@ -83,7 +82,6 @@ export class GroupCallService
     for (const cleanup of this.pendingCleanups.values())
       if (cleanup.timer) clearTimeout(cleanup.timer);
     this.pendingCleanups.clear();
-    this.graceDeadlines.clear();
     this.bindings.clear();
     this.sockets.clear();
   }
@@ -120,13 +118,14 @@ export class GroupCallService
         throw err;
       }
       this.schedule(data);
-      emitGroupChange(
-        this.realtime,
-        { before: data, after: data, outcome: "CHANGED", command: { type: "start" } },
-        this.graceDeadlines,
-      );
+      emitGroupChange(this.realtime, {
+        before: data,
+        after: data,
+        outcome: "CHANGED",
+        command: { type: "start" },
+      });
       this.realtime.joinCall([userId], id);
-      return groupSnapshot(data, userId, this.graceDeadlines);
+      return groupSnapshot(data, userId);
     });
   }
 
@@ -168,7 +167,7 @@ export class GroupCallService
       }
       this.realtime.joinCall([userId], callId);
       const livekit = await this.issueToken(after, userId, dto.joinAttemptId);
-      return { ...groupSnapshot(after, userId, this.graceDeadlines), livekit };
+      return { ...groupSnapshot(after, userId), livekit };
     });
   }
 
@@ -189,7 +188,7 @@ export class GroupCallService
   }
 
   async detail(userId: string, callId: string) {
-    return this.withCall(callId, async (data) => groupSnapshot(data, userId, this.graceDeadlines));
+    return this.withCall(callId, async (data) => groupSnapshot(data, userId));
   }
 
   async active(userId: string) {
@@ -200,7 +199,7 @@ export class GroupCallService
         return this.withCall(initial.call.id, async (data) => {
           const current = data.participants.find((row) => row.userId === userId);
           return data.call.status !== "COMPLETED" && current && GROUP_BUSY_STATES.has(current.state)
-            ? groupSnapshot(data, userId, this.graceDeadlines)
+            ? groupSnapshot(data, userId)
             : null;
         });
     }
@@ -223,12 +222,12 @@ export class GroupCallService
         // Batch the complete roster/profile snapshot; only overdue sessions need individual writes.
         for (let data of await this.repo.findByIds(ids)) {
           try {
-            for (const deadline of groupDeadlines(data, this.graceDeadlines)) {
+            for (const deadline of groupDeadlines(data)) {
               if (data.call.status === "COMPLETED") break;
               if (deadline.at <= Date.now())
                 data = await this.apply(data.call.id, deadline.command);
             }
-            const snapshot = groupSnapshot(data, userId, this.graceDeadlines);
+            const snapshot = groupSnapshot(data, userId);
             snapshots.push(snapshot);
             unavailable.delete(data.call.id);
             if (snapshot.status !== "COMPLETED") this.realtime.joinCall([userId], data.call.id);
@@ -267,7 +266,7 @@ export class GroupCallService
         const data = groups.find((group) => group.call.id === row.id);
         if (!data) throw new SystemError("database", "Group call history has no card");
         // Historical participants retain their personal history after losing membership.
-        return groupSnapshot(data, userId, this.graceDeadlines, "history");
+        return groupSnapshot(data, userId, "history");
       }),
     };
   }
@@ -304,7 +303,7 @@ export class GroupCallService
       const participant = after.participants.find((member) => member.userId === context.userId);
       if (participant?.state === "JOINED" && dto.connectionState === "CONNECTED")
         this.bind(context, after, dto.joinAttemptId);
-      return groupSnapshot(after, context.userId, this.graceDeadlines);
+      return groupSnapshot(after, context.userId);
     });
   }
 
@@ -347,11 +346,11 @@ export class GroupCallService
   ): Promise<T> {
     return this.run(conversationId, async () => {
       const scope: GroupMembershipScope = {
-        timing: { now: new Date(), graceDeadlines: this.graceDeadlines },
+        timing: { now: new Date() },
         changes: [],
       };
       const result = await action(scope);
-      for (const change of scope.changes) await this.committed(change, Date.now());
+      for (const change of scope.changes) await this.committed(change);
       return result;
     });
   }
@@ -373,7 +372,7 @@ export class GroupCallService
       const [fresh] = await this.repo.findByIds([callId]);
       if (!fresh) throw new BusinessError("CALL_NOT_FOUND");
       let data = fresh;
-      for (const deadline of groupDeadlines(data, this.graceDeadlines)) {
+      for (const deadline of groupDeadlines(data)) {
         if (data.call.status === "COMPLETED") break;
         if (deadline.at <= Date.now()) data = await this.apply(callId, deadline.command);
       }
@@ -383,7 +382,7 @@ export class GroupCallService
 
   private async action(callId: string, userId: string, command: GroupCommand) {
     return this.withCall(callId, async () =>
-      groupSnapshot(await this.apply(callId, command), userId, this.graceDeadlines),
+      groupSnapshot(await this.apply(callId, command), userId),
     );
   }
 
@@ -391,16 +390,15 @@ export class GroupCallService
     const now = Date.now();
     const change = await this.repo.mutate(callId, command, {
       now: new Date(now),
-      graceDeadlines: this.graceDeadlines,
     });
-    await this.committed(change, now);
+    await this.committed(change);
     return change.after;
   }
 
   private schedule(data: GroupCallData): void {
     if (this.state === "STOPPED") return;
     const prefix = `${data.call.id}:`;
-    const desired = groupDeadlines(data, this.graceDeadlines);
+    const desired = groupDeadlines(data);
     const keys = new Set(desired.map((deadline) => `${prefix}${deadline.key}`));
     for (const [key, timer] of this.timers)
       if (key.startsWith(prefix) && !keys.has(key)) {
@@ -478,30 +476,25 @@ export class GroupCallService
     this.bindings.set(attemptId, { ...context, attemptId, callId: data.call.id });
   }
 
-  private record(change: GroupChange, at: number): void {
+  private record(change: GroupChange): void {
     for (const member of change.after.participants) {
       const previous = change.before.participants.find((row) => row.userId === member.userId);
-      if (member.state === "RECONNECTING" && previous?.state === "JOINED" && member.joinAttemptId)
-        this.graceDeadlines.set(member.joinAttemptId, at + GROUP_GRACE_MS);
-      if (member.joinAttemptId && member.state !== "RECONNECTING")
-        this.graceDeadlines.delete(member.joinAttemptId);
       if (
         previous?.joinAttemptId &&
         (member.joinAttemptId !== previous.joinAttemptId || !GROUP_BUSY_STATES.has(member.state))
       ) {
         this.bindings.delete(previous.joinAttemptId);
-        this.graceDeadlines.delete(previous.joinAttemptId);
       }
     }
   }
 
-  private async committed(change: GroupChange, at: number): Promise<void> {
-    this.record(change, at);
+  private async committed(change: GroupChange): Promise<void> {
+    this.record(change);
     this.schedule(change.after);
     this.enqueueCleanup(change);
     const revoked = change.command.type === "revoke" ? change.command.userIds : [];
     if (revoked.length) this.realtime.leaveCall([...revoked], change.after.call.id);
-    emitGroupChange(this.realtime, change, this.graceDeadlines);
+    emitGroupChange(this.realtime, change);
     if (change.after.call.status === "COMPLETED")
       this.realtime.leaveCall(
         change.before.participants.map((member) => member.userId),

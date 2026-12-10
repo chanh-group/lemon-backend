@@ -85,6 +85,7 @@ describe("Group call schema", () => {
       callParticipants.joinedAt,
       callParticipants.leftAt,
       callParticipants.joinAttemptId,
+      callParticipants.reconnectExpiresAt,
     ]) {
       expect(column.notNull).toBe(false);
       expect(column.hasDefault).toBe(false);

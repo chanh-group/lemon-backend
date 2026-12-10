@@ -111,6 +111,7 @@ export const callParticipants = pgTable(
     joinedAt: timestamp("joined_at", { withTimezone: true, mode: "date" }),
     leftAt: timestamp("left_at", { withTimezone: true, mode: "date" }),
     joinAttemptId: uuid("join_attempt_id"),
+    reconnectExpiresAt: timestamp("reconnect_expires_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [
     primaryKey({ columns: [table.callId, table.userId] }),

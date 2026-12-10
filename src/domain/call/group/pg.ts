@@ -192,7 +192,8 @@ function participantChanged(
     a.joinAttemptId !== b.joinAttemptId ||
     a.acceptedAt?.getTime() !== b.acceptedAt?.getTime() ||
     a.joinedAt?.getTime() !== b.joinedAt?.getTime() ||
-    a.leftAt?.getTime() !== b.leftAt?.getTime()
+    a.leftAt?.getTime() !== b.leftAt?.getTime() ||
+    a.reconnectExpiresAt?.getTime() !== b.reconnectExpiresAt?.getTime()
   );
 }
 
@@ -226,12 +227,12 @@ async function applyLocked(
     const values = sql.join(
       changed.map(
         (member) =>
-          sql`(${member.userId}::uuid, ${member.state}::call_participant_state, ${member.isHost}::boolean, ${member.acceptedAt}::timestamptz, ${member.joinedAt}::timestamptz, ${member.leftAt}::timestamptz, ${member.joinAttemptId}::uuid)`,
+          sql`(${member.userId}::uuid, ${member.state}::call_participant_state, ${member.isHost}::boolean, ${member.acceptedAt}::timestamptz, ${member.joinedAt}::timestamptz, ${member.leftAt}::timestamptz, ${member.joinAttemptId}::uuid, ${member.reconnectExpiresAt}::timestamptz)`,
       ),
       sql`, `,
     );
     await tx.execute(
-      sql`UPDATE ${callParticipants} SET state = patch.state, is_host = patch.is_host, accepted_at = patch.accepted_at, joined_at = patch.joined_at, left_at = patch.left_at, join_attempt_id = patch.join_attempt_id FROM (VALUES ${values}) AS patch(user_id, state, is_host, accepted_at, joined_at, left_at, join_attempt_id) WHERE ${callParticipants.callId} = ${before.call.id}::uuid AND ${callParticipants.userId} = patch.user_id`,
+      sql`UPDATE ${callParticipants} SET state = patch.state, is_host = patch.is_host, accepted_at = patch.accepted_at, joined_at = patch.joined_at, left_at = patch.left_at, join_attempt_id = patch.join_attempt_id, reconnect_expires_at = patch.reconnect_expires_at FROM (VALUES ${values}) AS patch(user_id, state, is_host, accepted_at, joined_at, left_at, join_attempt_id, reconnect_expires_at) WHERE ${callParticipants.callId} = ${before.call.id}::uuid AND ${callParticipants.userId} = patch.user_id`,
     );
   }
   if (callChanged)
@@ -284,7 +285,7 @@ export async function revokeGroupCallMembership(
     tx,
     before,
     { type: "revoke", userIds, reason: disband ? "GROUP_DISBANDED" : "MEMBERSHIP_REVOKED" },
-    scope?.timing ?? { now: new Date(), graceDeadlines: new Map() },
+    scope?.timing ?? { now: new Date() },
   );
   scope?.changes.push(change);
 }

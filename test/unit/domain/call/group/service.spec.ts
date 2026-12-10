@@ -404,6 +404,88 @@ describe("GroupCallService", () => {
     expect(result.myState).toBe("JOINED");
   });
 
+  it.each(["detail", "sync"] as const)(
+    "preserves the persisted grace and host when another instance handles %s",
+    async (operation) => {
+      const data = await seed(true);
+      const other = new GroupCallService(
+        repo,
+        cache,
+        media as unknown as LiveKitMediaService,
+        realtime as unknown as RealtimeService,
+        conversations as unknown as ConversationRepository,
+      );
+      try {
+        await service.handleMediaState(
+          { userId: ids.caller, socketId: ids.caller },
+          { callId: data.call.id, joinAttemptId: ids.attempt, connectionState: "RECONNECTING" },
+        );
+        const deadline = new Date(Date.now() + 15_000);
+        expect(repo.calls.get(data.call.id)?.participants[0]?.reconnectExpiresAt).toEqual(deadline);
+        vi.setSystemTime(Date.now() + 1_000);
+        const read = async () =>
+          operation === "detail"
+            ? other.detail(ids.caller, data.call.id)
+            : (await other.sync(ids.caller, [data.call.id])).calls[0];
+        expect(await read()).toMatchObject({
+          myState: "RECONNECTING",
+          hostUserId: ids.caller,
+          status: "GROUP_ACTIVE",
+          reconnectExpiresAt: deadline,
+        });
+        vi.setSystemTime(deadline);
+        expect(await read()).toMatchObject({
+          myState: "LEFT",
+          hostUserId: ids.member,
+          status: "GROUP_ACTIVE",
+        });
+        expect(repo.calls.get(data.call.id)?.participants[0]?.reconnectExpiresAt).toBeNull();
+      } finally {
+        other.onApplicationShutdown();
+      }
+    },
+  );
+
+  it("ignores another instance's old timer after reconnect and preserves a newer grace on the same attempt", async () => {
+    const data = await seed(true);
+    const other = new GroupCallService(
+      repo,
+      cache,
+      media as unknown as LiveKitMediaService,
+      realtime as unknown as RealtimeService,
+      conversations as unknown as ConversationRepository,
+    );
+    const context = { userId: ids.caller, socketId: "other-instance" };
+    const dto = { callId: data.call.id, joinAttemptId: ids.attempt };
+    try {
+      await service.handleMediaState(
+        { userId: ids.caller, socketId: ids.caller },
+        { ...dto, connectionState: "RECONNECTING" },
+      );
+      await other.handleSocketConnected(context);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const connected = await other.handleMediaState(context, {
+        ...dto,
+        connectionState: "CONNECTED",
+      });
+      expect(connected.myState).toBe("JOINED");
+      expect(connected).not.toHaveProperty("reconnectExpiresAt");
+      expect(repo.calls.get(data.call.id)?.participants[0]?.reconnectExpiresAt).toBeNull();
+      await other.handleMediaState(context, { ...dto, connectionState: "RECONNECTING" });
+      const deadline = new Date(Date.now() + 15_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await service.detail(ids.caller, data.call.id)).toMatchObject({
+        myState: "RECONNECTING",
+        hostUserId: ids.caller,
+        reconnectExpiresAt: deadline,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await other.detail(ids.caller, data.call.id)).myState).toBe("LEFT");
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
   it("expires grace on read even if the timer callback has not run and rejects an old CONNECTED", async () => {
     const data = await seed(true);
     const context = { userId: ids.caller, socketId: ids.caller };
