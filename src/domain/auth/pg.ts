@@ -25,8 +25,29 @@ function activeSessionFilter(userId: string, sessionId: string): SQL | undefined
 export class AuthSessionPgRepository implements AuthSessionRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
 
-  async create(userId: string, sessionId: string, expiresAt: Date): Promise<void> {
-    await this.db.insert(authSessions).values({ id: sessionId, userId, expiresAt });
+  async create(
+    userId: string,
+    sessionId: string,
+    expiresAt: Date,
+    authVersion: number,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [user] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          and(
+            eq(users.id, userId),
+            eq(users.authVersion, authVersion),
+            eq(users.isActive, true),
+            isNull(users.deletedAt),
+          ),
+        )
+        .for("update");
+      if (!user) return false;
+      await tx.insert(authSessions).values({ id: sessionId, userId, expiresAt });
+      return true;
+    });
   }
 
   async isActive(userId: string, sessionId: string): Promise<boolean> {
@@ -92,6 +113,22 @@ export class AuthSessionPgRepository implements AuthSessionRepository {
     await this.db.transaction(async (tx) => {
       await tx.delete(authSessions).where(eq(authSessions.userId, userId));
       await tx.execute(sql`select pg_notify(${AUTH_REVOCATION_CHANNEL}, ${`u:${userId}`})`);
+    });
+  }
+
+  async revokeVersion(userId: string, authVersion: number): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const updated = await tx
+        .update(users)
+        .set({ authVersion: sql`${users.authVersion} + 1` })
+        .where(
+          and(eq(users.id, userId), eq(users.authVersion, authVersion), isNull(users.deletedAt)),
+        )
+        .returning({ id: users.id });
+      if (!updated.length) return false;
+      await tx.delete(authSessions).where(eq(authSessions.userId, userId));
+      await tx.execute(sql`select pg_notify(${AUTH_REVOCATION_CHANNEL}, ${`u:${userId}`})`);
+      return true;
     });
   }
 

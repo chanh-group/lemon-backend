@@ -359,7 +359,7 @@ describe("UserService", () => {
 
   describe("updatePasswordHash", () => {
     it("calls repo.updatePasswordHash", async () => {
-      mockRepo.updatePasswordHash.mockResolvedValueOnce(true);
+      mockRepo.updatePasswordHash.mockResolvedValueOnce(0);
       await service.updatePasswordHash(mockUser.id, "new$hash");
       expect(mockRepo.updatePasswordHash).toHaveBeenCalledWith(mockUser.id, "new$hash");
     });

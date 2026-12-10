@@ -66,8 +66,8 @@ describe("durable password revocation with PostgreSQL and Redis", () => {
     const expired = uuidv7();
     const active = uuidv7();
     await Promise.all([
-      sessions.create(userId, expired, new Date(Date.now() - 60_000)),
-      sessions.create(userId, active, new Date(Date.now() + 60_000)),
+      sessions.create(userId, expired, new Date(Date.now() - 60_000), 0),
+      sessions.create(userId, active, new Date(Date.now() + 60_000), 0),
     ]);
     expect(await sessions.purgeExpired(100)).toBeGreaterThanOrEqual(1);
     expect(await sessions.isActive(userId, expired)).toBe(false);
