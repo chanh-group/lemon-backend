@@ -212,8 +212,13 @@ export class GroupCallService
     return this.action(callId, userId, { type: "reject", userId });
   }
 
-  async leave(userId: string, callId: string, attemptId: string) {
-    return this.action(callId, userId, { type: "leave", userId, attemptId });
+  async leave(
+    userId: string,
+    callId: string,
+    attemptId: string,
+    reason: "USER_LEAVE" | "WINDOW_CLOSED" = "USER_LEAVE",
+  ) {
+    return this.action(callId, userId, { type: "leave", userId, attemptId, reason });
   }
 
   async end(userId: string, callId: string, mode: "cancel" | "end") {

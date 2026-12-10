@@ -35,7 +35,13 @@ export const groupCallEventSchemas = {
   [REALTIME_EVENTS.CALL_PARTICIPANT_RECONNECTED]: attempt,
   [REALTIME_EVENTS.CALL_PARTICIPANT_LEFT]: participant.extend({
     joinAttemptId: z.uuid().nullable(),
-    reason: z.enum(["USER_LEAVE", "DISCONNECTED_TIMEOUT", "MEMBERSHIP_REVOKED", "JOIN_FAILED"]),
+    reason: z.enum([
+      "USER_LEAVE",
+      "WINDOW_CLOSED",
+      "DISCONNECTED_TIMEOUT",
+      "MEMBERSHIP_REVOKED",
+      "JOIN_FAILED",
+    ]),
   }),
   [REALTIME_EVENTS.CALL_HOST_TRANSFERRED]: groupCallEnvelopeSchema.extend({
     previousHostId: z.uuid().nullable(),

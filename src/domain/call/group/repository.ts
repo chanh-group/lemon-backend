@@ -32,7 +32,12 @@ export type GroupCommand =
       state: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
     }
   | { type: "reject"; userId: string }
-  | { type: "leave"; userId: string; attemptId: string }
+  | {
+      type: "leave";
+      userId: string;
+      attemptId: string;
+      reason: "USER_LEAVE" | "WINDOW_CLOSED";
+    }
   | { type: "end"; userId: string; mode: "cancel" | "end" }
   | {
       type: "expire";

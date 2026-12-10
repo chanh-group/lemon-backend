@@ -902,7 +902,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
   async leaveGroupCall(userId: string, callId: string, dto: GroupLeaveDto) {
     if (!this.groupCalls) throw new SystemError("unavailable", "Group call lifecycle unavailable");
-    return this.groupCalls.leave(userId, callId, dto.joinAttemptId);
+    return this.groupCalls.leave(userId, callId, dto.joinAttemptId, dto.reason);
   }
 
   async syncCalls(userId: string, knownCallIds?: string) {

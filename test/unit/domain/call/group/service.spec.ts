@@ -1,5 +1,6 @@
 import { v7 as uuidv7 } from "uuid";
 import { GroupCallService } from "../../../../../src/domain/call/group/service.js";
+import { REALTIME_EVENTS } from "../../../../../src/domain/realtime/constants.js";
 import { MemoryCacheService } from "../../../../../src/utils/cache/memory.js";
 import { activeCallUserKey } from "../../../../../src/utils/cache/keys.js";
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
@@ -368,7 +369,12 @@ describe("GroupCallService", () => {
     const data = await seed(true);
     await repo.mutate(
       data.call.id,
-      { type: "leave", userId: ids.caller, attemptId: ids.attempt },
+      {
+        type: "leave",
+        userId: ids.caller,
+        attemptId: ids.attempt,
+        reason: "USER_LEAVE",
+      },
       { now: new Date() },
     );
     expect(repo.cleanupJobs.size).toBe(2);
@@ -390,7 +396,12 @@ describe("GroupCallService", () => {
     const data = await seed(true);
     await repo.mutate(
       data.call.id,
-      { type: "leave", userId: ids.caller, attemptId: ids.attempt },
+      {
+        type: "leave",
+        userId: ids.caller,
+        attemptId: ids.attempt,
+        reason: "USER_LEAVE",
+      },
       { now: new Date() },
     );
     await repo.claimCleanupJobs(uuidv7());
@@ -968,6 +979,21 @@ describe("GroupCallService", () => {
     expect(order).toEqual(["committed"]);
   });
 
+  it("keeps only the viewer in historical roster after membership is revoked", async () => {
+    const data = await seed(true);
+    data.participants[1]!.membership = "REVOKED";
+
+    const history = await service.list(ids.member, 10);
+    expect(history.items[0]).toMatchObject({
+      myState: "JOINED",
+      roster: [{ userId: ids.member, state: "JOINED" }],
+    });
+    const historicalCall = history.items[0];
+    if (!historicalCall || !("roster" in historicalCall))
+      throw new Error("Expected a group call history item");
+    expect(historicalCall.roster.map((member) => member.userId)).toEqual([ids.member]);
+  });
+
   it("routes the group REST operations through the group lifecycle while preserving the direct boundary", async () => {
     const directRepo = {
       findById: vi.fn().mockResolvedValue(null),
@@ -995,7 +1021,15 @@ describe("GroupCallService", () => {
       joinAttemptId: attemptId,
       previousJoinAttemptId: null,
     });
-    await root.leaveGroupCall(ids.member, started.id, { joinAttemptId: attemptId });
+    await root.leaveGroupCall(ids.member, started.id, {
+      joinAttemptId: attemptId,
+      reason: "WINDOW_CLOSED",
+    });
+    expect(realtime.emitGroupCallEvent).toHaveBeenCalledWith(
+      REALTIME_EVENTS.CALL_PARTICIPANT_LEFT,
+      expect.objectContaining({ userId: ids.member, reason: "WINDOW_CLOSED" }),
+      [],
+    );
     expect((await root.getCallById(ids.caller, started.id)).status).toBe("GROUP_INIT");
     expect((await root.getActiveCall(ids.caller))?.id).toBe(started.id);
     expect((await root.syncCalls(ids.caller, started.id)).calls).toHaveLength(1);

@@ -333,7 +333,12 @@ describe("GroupCallPgRepository", () => {
       const now = new Date();
       const command =
         type === "leave"
-          ? ({ type, userId: ids.caller, attemptId: ids.attempt } as const)
+          ? ({
+              type,
+              userId: ids.caller,
+              attemptId: ids.attempt,
+              reason: "USER_LEAVE",
+            } as const)
           : ({ type, userId: ids.caller, mode: "end" } as const);
       const after = { ...before, ...reduceGroupCall(before, command, { now }) };
       const io = boundary([

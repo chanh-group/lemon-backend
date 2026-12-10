@@ -60,6 +60,22 @@ describe("Group call wire DTOs", () => {
     ).toThrow(SystemError);
   });
 
+  it("accepts WINDOW_CLOSED as a participant-left reason", () => {
+    const payload = {
+      kind: "GROUP" as const,
+      callId: ids.call,
+      conversationId: ids.conversation,
+      userId: ids.member,
+      joinAttemptId: ids.attempt,
+      reason: "WINDOW_CLOSED" as const,
+      joinedCount: 1,
+      hostUserId: ids.caller,
+    };
+    expect(toGroupCallEventPayload(REALTIME_EVENTS.CALL_PARTICIPANT_LEFT, payload)).toEqual(
+      payload,
+    );
+  });
+
   it("can notify an invited member whose membership was revoked before any media attempt", () => {
     const event = REALTIME_EVENTS.CALL_PARTICIPANT_LEFT;
     const payload = {
