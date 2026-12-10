@@ -55,15 +55,17 @@ export function groupSnapshot(
     endReason: data.call.endReason as Parameters<
       typeof toGroupCallSnapshotResponse
     >[0]["endReason"],
-    roster:
-      mine.membership === "ACTIVE"
-        ? data.participants.map((member) => ({
-            ...member,
-            username: member.user.username,
-            fullName: member.user.fullName,
-            avatarUrl: member.user.avatarUrl,
-          }))
-        : [],
+    roster: (mine.membership === "ACTIVE"
+      ? data.participants
+      : mode === "history"
+        ? [mine]
+        : []
+    ).map((member) => ({
+      ...member,
+      username: member.user.username,
+      fullName: member.user.fullName,
+      avatarUrl: member.user.avatarUrl,
+    })),
     myState: mine.state,
     myJoinAttemptId: mine.joinAttemptId,
     joinEligibility: eligibility,

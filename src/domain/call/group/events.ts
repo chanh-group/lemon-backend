@@ -49,7 +49,9 @@ function participantEvent(
               ? "DISCONNECTED_TIMEOUT"
               : change.command.type === "media"
                 ? "JOIN_FAILED"
-                : "USER_LEAVE",
+                : change.command.type === "leave"
+                  ? change.command.reason
+                  : "USER_LEAVE",
       },
       [],
     );

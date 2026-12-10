@@ -247,10 +247,11 @@ describe("CallController", () => {
     await request(server).post(`/calls/${mockCallId}/join`).send({}).expect(422);
     await request(server)
       .post(`/calls/${mockCallId}/leave`)
-      .send({ joinAttemptId: mockConvId })
+      .send({ joinAttemptId: mockConvId, reason: "WINDOW_CLOSED" })
       .expect(200);
     expect(leaveGroupCallMock).toHaveBeenCalledWith(mockUserId, mockCallId, {
       joinAttemptId: mockConvId,
+      reason: "WINDOW_CLOSED",
     });
     await request(server).get(`/calls/sync?knownCallIds=${mockCallId}`).expect(200);
     expect(syncCallsMock).toHaveBeenCalledWith(mockUserId, mockCallId);
