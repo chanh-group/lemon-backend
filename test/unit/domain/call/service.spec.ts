@@ -36,6 +36,7 @@ describe("CallService", () => {
 
   let cacheGetRawMock: Mock;
   let cacheSetRawMock: Mock;
+  let cacheExtendLockMock: Mock;
   let cacheTryAcquireLockMock: Mock;
   let cacheReleaseLockMock: Mock;
   let cacheDeleteMock: Mock;
@@ -147,6 +148,7 @@ describe("CallService", () => {
 
     cacheGetRawMock = vi.fn().mockResolvedValue(null);
     cacheSetRawMock = vi.fn().mockResolvedValue(undefined);
+    cacheExtendLockMock = vi.fn().mockResolvedValue(true);
     cacheTryAcquireLockMock = vi.fn().mockResolvedValue(true);
     cacheReleaseLockMock = vi.fn().mockResolvedValue(undefined);
     cacheDeleteMock = vi.fn().mockResolvedValue(undefined);
@@ -154,6 +156,7 @@ describe("CallService", () => {
     const cache = {
       getRaw: cacheGetRawMock,
       setRaw: cacheSetRawMock,
+      extendLock: cacheExtendLockMock,
       tryAcquireLock: cacheTryAcquireLockMock,
       releaseLock: cacheReleaseLockMock,
       delete: cacheDeleteMock,
@@ -457,13 +460,13 @@ describe("CallService", () => {
         ["INITIATED", "RINGING"],
         expect.objectContaining({ status: "ACCEPTED" }),
       );
-      expect(cacheSetRawMock).toHaveBeenCalledTimes(2);
-      expect(cacheSetRawMock).toHaveBeenCalledWith(
+      expect(cacheExtendLockMock).toHaveBeenCalledTimes(2);
+      expect(cacheExtendLockMock).toHaveBeenCalledWith(
         activeCallUserKey(callerId),
         callId,
         CALL_ACTIVE_LOCK_TTL_SECONDS,
       );
-      expect(cacheSetRawMock).toHaveBeenCalledWith(
+      expect(cacheExtendLockMock).toHaveBeenCalledWith(
         activeCallUserKey(calleeId),
         callId,
         CALL_ACTIVE_LOCK_TTL_SECONDS,
@@ -478,6 +481,48 @@ describe("CallService", () => {
       expect(result.status).toBe("ACCEPTED");
       expect(result.livekit).toBeDefined();
       expect(result.livekit.room).toBe(callId);
+    });
+
+    it("does not overwrite a newer owner when accept resumes after end", async () => {
+      const locks = new Map([
+        [activeCallUserKey(callerId), callId],
+        [activeCallUserKey(calleeId), callId],
+      ]);
+      let resume!: () => void;
+      let started!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const entered = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      cacheExtendLockMock.mockImplementation(async (key: string, owner: string) => {
+        started();
+        await paused;
+        return locks.get(key) === owner;
+      });
+      cacheReleaseLockMock.mockImplementation(async (key: string, owner: string) => {
+        if (locks.get(key) === owner) locks.delete(key);
+      });
+      const accepted = { ...mockCall, status: "ACCEPTED", answeredAt: new Date() };
+      updateStatusMock
+        .mockResolvedValueOnce(accepted)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...accepted, status: "COMPLETED" });
+      const accepting = service.acceptCall(calleeId, callId);
+      await entered;
+      await service.endCall(callerId, callId);
+      locks.set(activeCallUserKey(callerId), "new-owner");
+      resume();
+      await accepting;
+      expect(locks.get(activeCallUserKey(callerId))).toBe("new-owner");
+    });
+
+    it("keeps acceptance best effort when lock extension fails", async () => {
+      cacheExtendLockMock.mockRejectedValue(new Error("redis unavailable"));
+      await expect(service.acceptCall(calleeId, callId)).resolves.toMatchObject({
+        status: "ACCEPTED",
+      });
     });
 
     it("preserves ringing timeout if updateStatus fails", async () => {

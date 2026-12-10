@@ -257,6 +257,18 @@ describe("MemoryCacheService", () => {
     expect(await c.tryAcquireLock("lock:k", "t2", 60)).toBe(true);
   });
 
+  it("extends only a live lock owned by the token", async () => {
+    const c = new MemoryCacheService();
+    expect(await c.extendLock("lock:k", "t1", 120)).toBe(false);
+    await c.tryAcquireLock("lock:k", "t1", 60);
+    expect(await c.extendLock("lock:k", "stale", 120)).toBe(false);
+    expect(await c.extendLock("lock:k", "t1", 120)).toBe(true);
+    vi.advanceTimersByTime(61_000);
+    expect(await c.getRaw("lock:k")).toBe("t1");
+    vi.advanceTimersByTime(60_000);
+    expect(await c.extendLock("lock:k", "t1", 120)).toBe(false);
+  });
+
   it("releaseLock with the owning token frees the lock", async () => {
     const c = new MemoryCacheService();
     await c.tryAcquireLock("lock:k", "t1", 60);

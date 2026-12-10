@@ -23,6 +23,7 @@ export const REVOKE_SESSION_COMMAND = "revokeSession";
 export const REVOKE_FAMILY_COMMAND = "revokeFamily";
 export const CHECK_OTP_COMMAND = "checkOtp";
 export const RELEASE_LOCK_COMMAND = "releaseLock";
+export const EXTEND_LOCK_COMMAND = "extendLock";
 
 /** Rotate refresh + update sessions JSON in 1 round trip. Returns 1 rotated, 0 stale. */
 export const ROTATE_REFRESH_LUA = `
@@ -150,6 +151,11 @@ export const RELEASE_LOCK_LUA = `
   end
 `;
 
+export const EXTEND_LOCK_LUA = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  return redis.call('EXPIRE', KEYS[1], ARGV[2])
+`;
+
 export const PUBLISH_FEED_LUA = `
   if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
   redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
@@ -157,7 +163,7 @@ export const PUBLISH_FEED_LUA = `
 `;
 
 /**
- * Register the five cache Lua scripts on a client. Exported so the module and
+ * Register the cache Lua scripts on a client. Exported so the module and
  * tests share the exact registration (names + scripts).
  */
 export function registerCacheCommands(client: Pick<Redis, "defineCommand">): void {
@@ -167,6 +173,7 @@ export function registerCacheCommands(client: Pick<Redis, "defineCommand">): voi
   client.defineCommand(REVOKE_FAMILY_COMMAND, { lua: REVOKE_FAMILY_LUA });
   client.defineCommand(CHECK_OTP_COMMAND, { lua: CHECK_OTP_LUA });
   client.defineCommand(RELEASE_LOCK_COMMAND, { lua: RELEASE_LOCK_LUA });
+  client.defineCommand(EXTEND_LOCK_COMMAND, { lua: EXTEND_LOCK_LUA });
 }
 
 export interface RedisWithCacheCommands extends Redis {
@@ -200,6 +207,7 @@ export interface RedisWithCacheCommands extends Redis {
     consume: string,
   ): Promise<number>;
   releaseLock(numKeys: 1, key: string, token: string): Promise<number>;
+  extendLock(numKeys: 1, key: string, token: string, expirationSecs: number): Promise<number>;
 }
 
 @Injectable()
@@ -401,6 +409,19 @@ export class RedisCacheService extends CacheStoreExt {
     } catch (err) {
       this.logger.warn(`Redis lock acquire failed: ${String(err)}`);
       throw new CacheError("lock acquire", err);
+    }
+  }
+
+  async extendLock(key: string, token: string, expirationSecs: number): Promise<boolean> {
+    try {
+      return (
+        (await this.execute("cache_lock", () =>
+          this.redis.extendLock(1, key, token, expirationSecs),
+        )) === 1
+      );
+    } catch (err) {
+      this.logger.warn(`Redis lock extension failed: ${String(err)}`);
+      throw new CacheError("lock extension", err);
     }
   }
 
