@@ -60,6 +60,8 @@ export const calls = pgTable(
     answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     endReason: text("end_reason"),
+    ownerInstanceId: uuid("owner_instance_id"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
     durationSecs: integer("duration_secs").generatedAlwaysAs(
       sql`CASE WHEN answered_at IS NULL OR ended_at IS NULL THEN 0 ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (ended_at - answered_at))))::INT END`,
     ),

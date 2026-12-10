@@ -12,6 +12,10 @@ import {
 } from "../../../../../src/domain/call/group/lifecycle.js";
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
 import { ids as baseIds, caller } from "../../realtime/fixtures.js";
+import {
+  GROUP_CALL_LEASE_TTL_MS,
+  GROUP_CALL_ORPHAN_GRACE_MS,
+} from "../../../../../src/domain/call/constants.js";
 
 export const ids = { ...baseIds, third: "0193a2b1-0000-7000-8000-000000000004" };
 
@@ -43,6 +47,8 @@ export function callData(now = new Date()): GroupCallData {
       answeredAt: null,
       endedAt: null,
       endReason: null,
+      ownerInstanceId: null,
+      leaseExpiresAt: null,
       durationSecs: 0,
     },
     caller,
@@ -79,6 +85,8 @@ export class MemoryGroupRepository implements GroupCallRepository {
       conversationId: input.conversationId,
       callerId: input.callerId,
       media: input.media,
+      ownerInstanceId: input.ownerInstanceId,
+      leaseExpiresAt: new Date(input.now.getTime() + GROUP_CALL_LEASE_TTL_MS),
     };
     data.participants = data.participants.map((member) => ({
       ...member,
@@ -111,6 +119,17 @@ export class MemoryGroupRepository implements GroupCallRepository {
     this.mutations.push(command);
     const before = this.calls.get(callId);
     if (!before) throw new BusinessError("CALL_NOT_FOUND");
+    if (
+      (command.type === "failure" &&
+        (!before.call.ownerInstanceId ||
+          !before.call.leaseExpiresAt ||
+          before.call.leaseExpiresAt.getTime() + GROUP_CALL_ORPHAN_GRACE_MS > Date.now())) ||
+      (timing.ownerInstanceId &&
+        (before.call.ownerInstanceId !== timing.ownerInstanceId ||
+          !before.call.leaseExpiresAt ||
+          before.call.leaseExpiresAt.getTime() <= Date.now()))
+    )
+      return { before, after: before, outcome: "UNCHANGED" as const, command };
     const draft = reduceGroupCall(before, command, timing);
     const outcome =
       JSON.stringify({ call: before.call, participants: before.participants }) ===
@@ -126,8 +145,34 @@ export class MemoryGroupRepository implements GroupCallRepository {
     return { before, after: this.visible(after), outcome, command };
   }
 
-  async findOpen() {
-    return [...this.calls.values()].filter((data) => data.call.status !== "COMPLETED");
+  async findOrphaned() {
+    return [...this.calls.values()].filter(
+      (data) =>
+        data.call.status !== "COMPLETED" &&
+        data.call.ownerInstanceId &&
+        data.call.leaseExpiresAt &&
+        data.call.leaseExpiresAt.getTime() + GROUP_CALL_ORPHAN_GRACE_MS <= Date.now(),
+    );
+  }
+  async renewLeases(ownerInstanceId: string) {
+    const ids: string[] = [];
+    for (const data of this.calls.values()) {
+      if (data.call.status === "COMPLETED") continue;
+      if (
+        (data.call.ownerInstanceId === ownerInstanceId &&
+          data.call.leaseExpiresAt &&
+          data.call.leaseExpiresAt.getTime() > Date.now()) ||
+        (data.call.ownerInstanceId === null && data.call.leaseExpiresAt === null)
+      ) {
+        data.call = {
+          ...data.call,
+          ownerInstanceId,
+          leaseExpiresAt: new Date(Date.now() + GROUP_CALL_LEASE_TTL_MS),
+        };
+        ids.push(data.call.id);
+      }
+    }
+    return ids;
   }
   async hasBusyUsers(userIds: readonly string[], exceptCallId?: string) {
     return [...this.calls.values()].some(

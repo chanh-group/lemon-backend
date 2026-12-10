@@ -267,6 +267,13 @@
       "when": 1796878344475,
       "tag": "0037_group_call_reconnect_deadline",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796879275557,
+      "tag": "0038_group_call_owner_lease",
+      "breakpoints": true
     }
   ]
 }

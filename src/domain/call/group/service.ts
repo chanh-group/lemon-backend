@@ -22,6 +22,7 @@ import {
   CALL_RING_TIMEOUT_MS,
   GROUP_CALL_CLEANUP_RETRY_MS,
   GROUP_CALL_LOCK_BUFFER_SECONDS,
+  GROUP_CALL_LEASE_HEARTBEAT_MS,
 } from "../constants.js";
 import { GROUP_BUSY_STATES, groupBusyOwner, groupDeadlines } from "./lifecycle.js";
 import { LiveKitMediaService } from "../media.js";
@@ -59,6 +60,8 @@ export class GroupCallService
     OnApplicationShutdown
 {
   private readonly logger = new Logger(GroupCallService.name);
+  readonly instanceId = uuidv7();
+  private leaseTimer?: ReturnType<typeof setTimeout>;
   private readonly sockets = new Map<string, string>();
   private readonly bindings = new Map<string, SocketBinding>();
   private readonly queues = new Map<string, Promise<void>>();
@@ -77,6 +80,7 @@ export class GroupCallService
 
   onApplicationShutdown(): void {
     this.state = "STOPPED";
+    if (this.leaseTimer) clearTimeout(this.leaseTimer);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     for (const cleanup of this.pendingCleanups.values())
@@ -87,15 +91,45 @@ export class GroupCallService
   }
 
   async onApplicationBootstrap(): Promise<void> {
-    // Restart terminates orphaned sessions; timers are deliberately not recovered across process restarts.
-    for (const data of await this.repo.findOpen())
-      await this.run(data.call.conversationId, async () => {
-        try {
-          await this.apply(data.call.id, { type: "failure" });
-        } catch (err) {
-          this.logger.error("Orphaned group call cleanup failed", { err });
-        }
-      });
+    if (this.leaseTimer) clearTimeout(this.leaseTimer);
+    await this.maintainLeases();
+    this.scheduleLeaseHeartbeat();
+  }
+
+  private async maintainLeases(): Promise<void> {
+    const ids = await this.repo.renewLeases(this.instanceId);
+    const [owned, orphaned] = await Promise.all([
+      this.repo.findByIds(ids),
+      this.repo.findOrphaned(),
+    ]);
+    const owners = new Set(ids);
+    for (const [key, timer] of this.timers)
+      if (!owners.has(key.slice(0, key.indexOf(":")))) {
+        clearTimeout(timer);
+        this.timers.delete(key);
+      }
+    for (const data of owned) this.schedule(data);
+    await Promise.all(
+      orphaned.map((data) =>
+        this.run(data.call.conversationId, async () => {
+          try {
+            await this.apply(data.call.id, { type: "failure" });
+          } catch (err) {
+            this.logger.error("Orphaned group call cleanup failed", { err });
+          }
+        }),
+      ),
+    );
+  }
+
+  private scheduleLeaseHeartbeat(): void {
+    if (this.state === "STOPPED") return;
+    this.leaseTimer = setTimeout(() => {
+      this.maintainLeases()
+        .catch((err: unknown) => this.logger.error("Group call lease maintenance failed", { err }))
+        .finally(() => this.scheduleLeaseHeartbeat());
+    }, GROUP_CALL_LEASE_HEARTBEAT_MS);
+    this.leaseTimer.unref();
   }
 
   async start(userId: string, conversationId: string, media: "VOICE" | "VIDEO") {
@@ -112,6 +146,7 @@ export class GroupCallService
           attemptId,
           media,
           now: new Date(),
+          ownerInstanceId: this.instanceId,
         });
       } catch (err) {
         if (acquired) await this.releaseBestEffort(userId, id, attemptId);
@@ -386,10 +421,15 @@ export class GroupCallService
     );
   }
 
-  private async apply(callId: string, command: GroupCommand): Promise<GroupCallData> {
+  private async apply(
+    callId: string,
+    command: GroupCommand,
+    ownerInstanceId?: string,
+  ): Promise<GroupCallData> {
     const now = Date.now();
     const change = await this.repo.mutate(callId, command, {
       now: new Date(now),
+      ownerInstanceId,
     });
     await this.committed(change);
     return change.after;
@@ -398,7 +438,12 @@ export class GroupCallService
   private schedule(data: GroupCallData): void {
     if (this.state === "STOPPED") return;
     const prefix = `${data.call.id}:`;
-    const desired = groupDeadlines(data);
+    const desired =
+      data.call.ownerInstanceId === this.instanceId &&
+      data.call.leaseExpiresAt &&
+      data.call.leaseExpiresAt.getTime() > Date.now()
+        ? groupDeadlines(data)
+        : [];
     const keys = new Set(desired.map((deadline) => `${prefix}${deadline.key}`));
     for (const [key, timer] of this.timers)
       if (key.startsWith(prefix) && !keys.has(key)) {
@@ -411,8 +456,8 @@ export class GroupCallService
       const timer = setTimeout(
         () => {
           this.timers.delete(key);
-          this.withCall(data.call.id, async () => {
-            await this.apply(data.call.id, deadline.command);
+          this.run(data.call.conversationId, async () => {
+            await this.apply(data.call.id, deadline.command, this.instanceId);
           }).catch((err: unknown) => {
             this.logger.error("Group call deadline processing failed", { err });
           });

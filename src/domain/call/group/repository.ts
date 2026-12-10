@@ -21,6 +21,7 @@ export interface GroupCallData {
 }
 export interface GroupTiming {
   now: Date;
+  ownerInstanceId?: string;
 }
 export type GroupCommand =
   | { type: "join"; userId: string; attemptId: string; previousAttemptId: string | null }
@@ -64,13 +65,15 @@ export interface GroupStartInput {
   attemptId: string;
   media: "VOICE" | "VIDEO";
   now: Date;
+  ownerInstanceId: string;
 }
 export interface GroupCallRepository {
   start(input: GroupStartInput): Promise<GroupCallData>;
   findByIds(callIds: readonly string[]): Promise<GroupCallData[]>;
   findRelevant(userId: string): Promise<GroupCallData[]>;
   mutate(callId: string, command: GroupCommand, timing: GroupTiming): Promise<GroupChange>;
-  findOpen(): Promise<GroupCallData[]>;
+  findOrphaned(): Promise<GroupCallData[]>;
+  renewLeases(ownerInstanceId: string): Promise<string[]>;
   hasBusyUsers(userIds: readonly string[], exceptCallId?: string): Promise<boolean>;
   history(
     userId: string,

@@ -43,9 +43,14 @@ function boundary(selectRows: unknown[][] = []) {
     values: vi.fn(() => ({ ...insertResult, onConflictDoNothing: vi.fn(() => insertResult) })),
     select: vi.fn(() => ({ onConflictDoNothing: vi.fn(() => ({ rowCount: 1 })) })),
   }));
-  const update = vi.fn(() => ({
-    set: vi.fn(() => ({ where: vi.fn().mockResolvedValue({ rowCount: 1 }) })),
+  const updateReturning = vi.fn().mockResolvedValue([]);
+  const updateSet = vi.fn(() => ({
+    where: vi.fn((condition: SQL) => {
+      conditions.push(condition);
+      return { rowCount: 1, returning: updateReturning };
+    }),
   }));
+  const update = vi.fn(() => ({ set: updateSet }));
   const execute = vi.fn(async (_query: SQL) => ({ rows: [] }));
   const tx = { select, insert, update, execute };
   const transaction = vi.fn(async (action: (value: typeof tx) => Promise<unknown>) => action(tx));
@@ -56,6 +61,8 @@ function boundary(selectRows: unknown[][] = []) {
     returning,
     execute,
     update,
+    updateReturning,
+    updateSet,
     transaction,
     conditions,
     locks,
@@ -92,6 +99,7 @@ describe("GroupCallPgRepository", () => {
       attemptId: ids.attempt,
       media: "VOICE",
       now: data.call.startedAt,
+      ownerInstanceId: ids.outsider,
     });
     expect(result.call.id).toBe(ids.call);
     expect(result.joinedCount).toBe(0);
@@ -115,6 +123,7 @@ describe("GroupCallPgRepository", () => {
         attemptId: ids.attempt,
         media: "VOICE",
         now: new Date(),
+        ownerInstanceId: ids.outsider,
       }),
     ).rejects.toMatchObject(new BusinessError(code as "BAD_REQUEST"));
     expect(io.insert).not.toHaveBeenCalled();
@@ -136,7 +145,7 @@ describe("GroupCallPgRepository", () => {
     const repo = new GroupCallPgRepository(io.db);
     expect(await repo.findByIds([])).toEqual([]);
     expect(await repo.findRelevant(ids.caller)).toEqual([]);
-    expect(await repo.findOpen()).toEqual([]);
+    expect(await repo.findOrphaned()).toEqual([]);
     expect(io.select).toHaveBeenCalledTimes(2);
   });
 
@@ -250,6 +259,54 @@ describe("GroupCallPgRepository", () => {
     expect(sql).toContain("ROW(");
   });
 
+  it("renews only live leases owned by this instance and adopts only unowned legacy calls", async () => {
+    const io = boundary();
+    io.updateReturning.mockResolvedValue([{ id: ids.call }]);
+    expect(await new GroupCallPgRepository(io.db).renewLeases(ids.outsider)).toEqual([ids.call]);
+    const query = new PgDialect().sqlToQuery(io.conditions[0]!);
+    expect(query.sql).toContain('"calls"."kind"');
+    expect(query.sql).toContain('"calls"."owner_instance_id" =');
+    expect(query.sql).toContain('"calls"."lease_expires_at" > clock_timestamp()');
+    expect(query.sql).toContain('"calls"."owner_instance_id" is null');
+    expect(query.sql).toContain('"calls"."lease_expires_at" is null');
+    expect(query.params).toContain(ids.outsider);
+    expect(io.update).toHaveBeenCalledOnce();
+  });
+
+  it("selects orphan candidates only after the database lease and protection period expire", async () => {
+    const io = boundary();
+    expect(await new GroupCallPgRepository(io.db).findOrphaned()).toEqual([]);
+    const query = new PgDialect().sqlToQuery(io.conditions[0]!);
+    expect(query.sql).toContain('"calls"."owner_instance_id" IS NOT NULL');
+    expect(query.sql).toContain("<= clock_timestamp()");
+  });
+
+  it.each([
+    { command: "failure", owner: ids.outsider, valid: true, orphaned: false },
+    { command: "timer", owner: ids.member, valid: true, orphaned: false },
+    { command: "timer", owner: ids.outsider, valid: false, orphaned: false },
+  ])(
+    "rechecks the lease under the call lock before $command writes",
+    async ({ command, owner, valid, orphaned }) => {
+      const data = joinedData();
+      const io = boundary([
+        [{ conversationId: ids.conversation }],
+        [],
+        [{ id: ids.call, ownerInstanceId: owner, leaseValid: valid, orphaned }],
+        [],
+        ...readRows(data),
+      ]);
+      const result = await new GroupCallPgRepository(io.db).mutate(
+        ids.call,
+        command === "failure" ? { type: "failure" } : { type: "expire", phase: "ring" },
+        { now: new Date(), ...(command === "timer" ? { ownerInstanceId: ids.outsider } : {}) },
+      );
+      expect(result.outcome).toBe("UNCHANGED");
+      expect(io.execute).not.toHaveBeenCalled();
+      expect(io.locks).toEqual(["conversations", "calls", "call_participants"]);
+    },
+  );
+
   it("hides individual or all terminal group history with conflict-safe inserts", async () => {
     const io = boundary();
     const repo = new GroupCallPgRepository(io.db);
@@ -263,7 +320,7 @@ describe("GroupCallPgRepository", () => {
     const repo = new GroupCallPgRepository(io.db);
     const cause = new Error("database unavailable");
     io.transaction.mockRejectedValue(cause);
-    await expect(repo.findOpen()).rejects.toMatchObject(
+    await expect(repo.findOrphaned()).rejects.toMatchObject(
       new SystemError("database", "Group call database operation failed", { cause }),
     );
   });

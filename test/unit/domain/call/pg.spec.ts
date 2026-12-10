@@ -94,6 +94,8 @@ describe("CallPgRepository", () => {
     answeredAt: null,
     endedAt: null,
     endReason: null,
+    ownerInstanceId: null,
+    leaseExpiresAt: null,
     durationSecs: 0,
   };
 

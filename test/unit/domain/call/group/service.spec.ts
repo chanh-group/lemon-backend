@@ -12,7 +12,12 @@ import { groupBusyOwner } from "../../../../../src/domain/call/group/lifecycle.j
 import { ids, callData, joinedData, MemoryGroupRepository } from "./fixtures.js";
 import { CallService } from "../../../../../src/domain/call/service.js";
 import type { CallRepository } from "../../../../../src/domain/call/repository.js";
-import { GROUP_CALL_CLEANUP_RETRY_MS } from "../../../../../src/domain/call/constants.js";
+import {
+  GROUP_CALL_CLEANUP_RETRY_MS,
+  GROUP_CALL_LEASE_TTL_MS,
+  GROUP_CALL_LEASE_HEARTBEAT_MS,
+  GROUP_CALL_ORPHAN_GRACE_MS,
+} from "../../../../../src/domain/call/constants.js";
 
 describe("GroupCallService", () => {
   let repo: MemoryGroupRepository;
@@ -27,7 +32,7 @@ describe("GroupCallService", () => {
   };
   const conversations = { isParticipant: vi.fn() };
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-08T10:00:00Z"));
     vi.clearAllMocks();
@@ -48,6 +53,7 @@ describe("GroupCallService", () => {
       realtime as unknown as RealtimeService,
       conversations as unknown as ConversationRepository,
     );
+    await service.onApplicationBootstrap();
   });
   afterEach(() => {
     service.onApplicationShutdown();
@@ -57,6 +63,8 @@ describe("GroupCallService", () => {
 
   async function seed(active = false) {
     const data = active ? joinedData() : callData();
+    data.call.ownerInstanceId = service.instanceId;
+    data.call.leaseExpiresAt = new Date(Date.now() + GROUP_CALL_LEASE_TTL_MS);
     repo.calls.set(data.call.id, data);
     for (const member of data.participants) {
       if (member.joinAttemptId)
@@ -68,6 +76,16 @@ describe("GroupCallService", () => {
       await service.handleSocketConnected({ userId: member.userId, socketId: member.userId });
     }
     return data;
+  }
+
+  function otherInstance() {
+    return new GroupCallService(
+      repo,
+      cache,
+      media as unknown as LiveKitMediaService,
+      realtime as unknown as RealtimeService,
+      conversations as unknown as ConversationRepository,
+    );
   }
 
   it("starts one snapshot/card with an accepted host, no token and no joined users", async () => {
@@ -527,7 +545,7 @@ describe("GroupCallService", () => {
       status: "COMPLETED",
       durationSecs: 0,
     });
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1); // Only the service-wide lease heartbeat remains.
   });
 
   it("keeps completed known calls in sync, excludes unavailable ones and never returns tokens", async () => {
@@ -578,14 +596,103 @@ describe("GroupCallService", () => {
     ).rejects.toBeInstanceOf(BusinessError);
   });
 
-  it("reconciles orphaned calls on boot instead of recovering timers after restart", async () => {
-    await seed();
+  it("reconciles only calls whose owner lease and protection period have expired", async () => {
+    const data = await seed(true);
+    data.call.leaseExpiresAt = new Date(Date.now() - GROUP_CALL_ORPHAN_GRACE_MS);
     await service.onApplicationBootstrap();
     expect(repo.calls.get(ids.call)?.call).toMatchObject({
       status: "COMPLETED",
       endReason: "SYSTEM_FAILURE",
     });
     expect(await service.hasBusyUsers([ids.caller])).toBe(false);
+  });
+
+  it("preserves a healthy owner's active call when another instance boots and keeps renewing", async () => {
+    const data = await seed(true);
+    const other = otherInstance();
+    try {
+      await other.onApplicationBootstrap();
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_LEASE_TTL_MS * 3);
+      expect(repo.calls.get(data.call.id)?.call).toMatchObject({
+        status: "GROUP_ACTIVE",
+        ownerInstanceId: service.instanceId,
+      });
+      expect(repo.calls.get(data.call.id)!.call.leaseExpiresAt!.getTime()).toBeGreaterThan(
+        Date.now(),
+      );
+      expect(media.deleteRoom).not.toHaveBeenCalled();
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
+  it("waits through lease expiry and protection before two nodes reconcile once", async () => {
+    const data = await seed(true);
+    const deadline = data.call.leaseExpiresAt!.getTime() + GROUP_CALL_ORPHAN_GRACE_MS;
+    service.onApplicationShutdown();
+    const first = otherInstance();
+    const second = otherInstance();
+    try {
+      vi.setSystemTime(deadline - 1);
+      await Promise.all([first.onApplicationBootstrap(), second.onApplicationBootstrap()]);
+      expect(repo.calls.get(data.call.id)?.call.status).toBe("GROUP_ACTIVE");
+      expect(media.deleteRoom).not.toHaveBeenCalled();
+      vi.setSystemTime(deadline);
+      await Promise.all([first.onApplicationBootstrap(), second.onApplicationBootstrap()]);
+      expect(repo.calls.get(data.call.id)?.call).toMatchObject({
+        status: "COMPLETED",
+        endReason: "SYSTEM_FAILURE",
+      });
+      expect(media.deleteRoom).toHaveBeenCalledExactlyOnceWith(data.call.id);
+      expect(
+        realtime.emitGroupCallEvent.mock.calls.filter(([name]) => name === "call:ended"),
+      ).toHaveLength(1);
+    } finally {
+      first.onApplicationShutdown();
+      second.onApplicationShutdown();
+    }
+  });
+
+  it("does not revive an expired owner lease or run its old deadline timers", async () => {
+    const data = await seed();
+    const expiry = data.call.leaseExpiresAt!;
+    vi.setSystemTime(expiry.getTime() + 1);
+    await service.onApplicationBootstrap();
+    expect(repo.calls.get(data.call.id)?.call.leaseExpiresAt).toEqual(expiry);
+    expect(repo.calls.get(data.call.id)?.call.status).toBe("GROUP_INIT");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.setSystemTime(expiry.getTime() + GROUP_CALL_ORPHAN_GRACE_MS);
+    await service.onApplicationBootstrap();
+    expect(repo.calls.get(data.call.id)?.call.endReason).toBe("SYSTEM_FAILURE");
+  });
+
+  it("adopts legacy unowned calls and restores timers instead of ending them on boot", async () => {
+    const data = await seed(true);
+    data.call.ownerInstanceId = null;
+    data.call.leaseExpiresAt = null;
+    const other = otherInstance();
+    try {
+      await other.onApplicationBootstrap();
+      expect(repo.calls.get(data.call.id)?.call).toMatchObject({
+        status: "GROUP_ACTIVE",
+        ownerInstanceId: other.instanceId,
+      });
+      expect(media.deleteRoom).not.toHaveBeenCalled();
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
+  it("does not treat a database error during heartbeat as evidence of an orphan", async () => {
+    const data = await seed(true);
+    vi.spyOn(repo, "renewLeases").mockRejectedValueOnce(new SystemError("database", "offline"));
+    await vi.advanceTimersByTimeAsync(GROUP_CALL_LEASE_HEARTBEAT_MS);
+    expect(repo.calls.get(data.call.id)?.call.status).toBe("GROUP_ACTIVE");
+    expect(media.deleteRoom).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(GROUP_CALL_LEASE_HEARTBEAT_MS);
+    expect(repo.calls.get(data.call.id)!.call.leaseExpiresAt!.getTime()).toBeGreaterThan(
+      Date.now(),
+    );
   });
 
   it("performs membership side effects only after the conversation transaction has returned", async () => {

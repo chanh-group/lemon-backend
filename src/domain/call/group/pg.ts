@@ -19,6 +19,8 @@ import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
   CALL_RING_LOCK_TTL_SECONDS,
   GROUP_CALL_MIN_MEMBERS,
+  GROUP_CALL_LEASE_TTL_MS,
+  GROUP_CALL_ORPHAN_GRACE_MS,
 } from "../constants.js";
 import { calls, callParticipants, callHistoryHiddenForUsers, type Call } from "../schema.js";
 import { reduceGroupCall } from "./lifecycle.js";
@@ -42,6 +44,14 @@ const profile = {
   avatarUrl: users.avatarUrl,
 };
 const callee = alias(users, "history_callee");
+
+const openGroup = and(
+  eq(calls.kind, "GROUP"),
+  inArray(calls.status, ["GROUP_INIT", "GROUP_ACTIVE"]),
+);
+const leaseValid = sql<boolean>`${calls.leaseExpiresAt} > clock_timestamp()`;
+const orphaned = sql<boolean>`${calls.ownerInstanceId} IS NOT NULL AND ${calls.leaseExpiresAt} + ${GROUP_CALL_ORPHAN_GRACE_MS} * interval '1 millisecond' <= clock_timestamp()`;
+const nextLease = sql`clock_timestamp() + ${GROUP_CALL_LEASE_TTL_MS} * interval '1 millisecond'`;
 
 async function database<T>(action: () => Promise<T>): Promise<T> {
   try {
@@ -335,6 +345,8 @@ export class GroupCallPgRepository implements GroupCallRepository {
             media: input.media,
             status: "GROUP_INIT",
             startedAt: input.now,
+            ownerInstanceId: input.ownerInstanceId,
+            leaseExpiresAt: nextLease,
           })
           .onConflictDoNothing()
           .returning();
@@ -421,7 +433,11 @@ export class GroupCallPgRepository implements GroupCallRepository {
           .from(conversations)
           .where(eq(conversations.id, lookup.conversationId))
           .for("update");
-        await tx.select({ id: calls.id }).from(calls).where(eq(calls.id, callId)).for("update");
+        const [lease] = await tx
+          .select({ id: calls.id, ownerInstanceId: calls.ownerInstanceId, leaseValid, orphaned })
+          .from(calls)
+          .where(eq(calls.id, callId))
+          .for("update");
         await tx
           .select({ userId: callParticipants.userId })
           .from(callParticipants)
@@ -430,6 +446,13 @@ export class GroupCallPgRepository implements GroupCallRepository {
           .for("update");
         const [before] = await readGroupCalls(tx, [callId]);
         if (!before) throw new BusinessError("CALL_NOT_FOUND");
+        // Recheck under the call lock: a heartbeat may have won since candidate selection.
+        if (
+          (command.type === "failure" && !lease?.orphaned) ||
+          (timing.ownerInstanceId &&
+            (lease?.ownerInstanceId !== timing.ownerInstanceId || !lease.leaseValid))
+        )
+          return { before, after: before, outcome: "UNCHANGED", command };
         if (command.type === "join" && (await busy(tx, [command.userId], callId)))
           throw new BusinessError("CALL_USER_BUSY");
         return applyLocked(tx, before, command, timing);
@@ -437,16 +460,14 @@ export class GroupCallPgRepository implements GroupCallRepository {
     );
   }
 
-  async findOpen(): Promise<GroupCallData[]> {
+  async findOrphaned(): Promise<GroupCallData[]> {
     return database(() =>
       this.db.transaction(
         async (tx) => {
           const rows = await tx
             .select({ id: calls.id })
             .from(calls)
-            .where(
-              and(eq(calls.kind, "GROUP"), inArray(calls.status, ["GROUP_INIT", "GROUP_ACTIVE"])),
-            );
+            .where(and(openGroup, orphaned));
           return readGroupCalls(
             tx,
             rows.map((row) => row.id),
@@ -455,6 +476,26 @@ export class GroupCallPgRepository implements GroupCallRepository {
         { isolationLevel: "repeatable read", accessMode: "read only" },
       ),
     );
+  }
+
+  async renewLeases(ownerInstanceId: string): Promise<string[]> {
+    return database(async () => {
+      const rows = await this.db
+        .update(calls)
+        .set({ ownerInstanceId, leaseExpiresAt: nextLease })
+        .where(
+          and(
+            openGroup,
+            or(
+              and(eq(calls.ownerInstanceId, ownerInstanceId), leaseValid),
+              // Older calls with no lease are adopted, never assumed to be orphaned.
+              and(isNull(calls.ownerInstanceId), isNull(calls.leaseExpiresAt)),
+            ),
+          ),
+        )
+        .returning({ id: calls.id });
+      return rows.map((row) => row.id);
+    });
   }
 
   async hasBusyUsers(userIds: readonly string[], exceptCallId?: string): Promise<boolean> {
