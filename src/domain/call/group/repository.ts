@@ -72,6 +72,7 @@ export interface GroupCallRepository {
   findByIds(callIds: readonly string[]): Promise<GroupCallData[]>;
   findRelevant(userId: string): Promise<GroupCallData[]>;
   mutate(callId: string, command: GroupCommand, timing: GroupTiming): Promise<GroupChange>;
+  backfillReconnectDeadlines(): Promise<void>;
   findOrphaned(): Promise<GroupCallData[]>;
   renewLeases(ownerInstanceId: string): Promise<string[]>;
   hasBusyUsers(userIds: readonly string[], exceptCallId?: string): Promise<boolean>;

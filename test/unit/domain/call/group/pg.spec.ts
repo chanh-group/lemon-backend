@@ -1,6 +1,9 @@
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect, type PgTable } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/node-postgres";
+import type { Pool } from "pg";
 import type { DrizzleDb } from "../../../../../src/configs/database.js";
+import { CALL_DISCONNECT_GRACE_MS } from "../../../../../src/domain/call/constants.js";
 import { GroupCallPgRepository } from "../../../../../src/domain/call/group/pg.js";
 import { SystemError } from "../../../../../src/utils/errors/system.js";
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
@@ -271,6 +274,37 @@ describe("GroupCallPgRepository", () => {
     expect(query.sql).toContain('"calls"."lease_expires_at" is null');
     expect(query.params).toContain(ids.outsider);
     expect(io.update).toHaveBeenCalledOnce();
+  });
+
+  it("backfills only missing deadlines of reconnecting participants in open group calls in one database update", async () => {
+    const query = vi.fn(async (_config: { text: string }, _params: unknown[]) => ({ rows: [] }));
+    const db = drizzle({ client: { query } as unknown as Pool }) as DrizzleDb;
+    await new GroupCallPgRepository(db).backfillReconnectDeadlines();
+    expect(query).toHaveBeenCalledOnce();
+    const [config, params] = query.mock.calls[0]!;
+    expect(config.text).toContain('update "call_participants" set "reconnect_expires_at"');
+    expect(config.text).toContain("clock_timestamp()");
+    expect(config.text).toContain('"call_participants"."state" =');
+    expect(config.text).toContain('"call_participants"."reconnect_expires_at" is null');
+    expect(config.text).toContain('"call_participants"."call_id" in (select "id" from "calls"');
+    expect(params).toEqual([
+      CALL_DISCONNECT_GRACE_MS,
+      "RECONNECTING",
+      "GROUP",
+      "GROUP_INIT",
+      "GROUP_ACTIVE",
+    ]);
+  });
+
+  it("preserves a failed backfill's database error and cause", async () => {
+    const io = boundary();
+    const cause = new Error("database unavailable");
+    io.updateSet.mockImplementation(() => {
+      throw cause;
+    });
+    await expect(new GroupCallPgRepository(io.db).backfillReconnectDeadlines()).rejects.toEqual(
+      new SystemError("database", "Group call database operation failed", { cause }),
+    );
   });
 
   it("selects orphan candidates only after the database lease and protection period expire", async () => {

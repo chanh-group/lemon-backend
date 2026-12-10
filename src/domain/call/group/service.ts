@@ -92,6 +92,7 @@ export class GroupCallService
 
   async onApplicationBootstrap(): Promise<void> {
     if (this.leaseTimer) clearTimeout(this.leaseTimer);
+    await this.repo.backfillReconnectDeadlines();
     await this.maintainLeases();
     this.scheduleLeaseHeartbeat();
   }

@@ -13,6 +13,7 @@ import {
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
 import { ids as baseIds, caller } from "../../realtime/fixtures.js";
 import {
+  CALL_DISCONNECT_GRACE_MS,
   GROUP_CALL_LEASE_TTL_MS,
   GROUP_CALL_ORPHAN_GRACE_MS,
 } from "../../../../../src/domain/call/constants.js";
@@ -143,6 +144,16 @@ export class MemoryGroupRepository implements GroupCallRepository {
     };
     this.calls.set(callId, after);
     return { before, after: this.visible(after), outcome, command };
+  }
+
+  async backfillReconnectDeadlines() {
+    if (this.fail) throw this.fail;
+    for (const data of this.calls.values()) {
+      if (data.call.status === "COMPLETED") continue;
+      for (const member of data.participants)
+        if (member.state === "RECONNECTING" && member.reconnectExpiresAt === null)
+          member.reconnectExpiresAt = new Date(Date.now() + CALL_DISCONNECT_GRACE_MS);
+    }
   }
 
   async findOrphaned() {

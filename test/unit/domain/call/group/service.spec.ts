@@ -13,6 +13,7 @@ import { ids, callData, joinedData, MemoryGroupRepository } from "./fixtures.js"
 import { CallService } from "../../../../../src/domain/call/service.js";
 import type { CallRepository } from "../../../../../src/domain/call/repository.js";
 import {
+  CALL_DISCONNECT_GRACE_MS,
   GROUP_CALL_CLEANUP_RETRY_MS,
   GROUP_CALL_LEASE_TTL_MS,
   GROUP_CALL_LEASE_HEARTBEAT_MS,
@@ -678,6 +679,72 @@ describe("GroupCallService", () => {
         ownerInstanceId: other.instanceId,
       });
       expect(media.deleteRoom).not.toHaveBeenCalled();
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
+  it("boots with a legacy reconnecting host and expires its backfilled grace without extending it on restart", async () => {
+    const data = await seed(true);
+    data.call.ownerInstanceId = null;
+    data.call.leaseExpiresAt = null;
+    data.participants[0]!.state = "RECONNECTING";
+    data.participants[0]!.reconnectExpiresAt = null;
+    const deadline = new Date(Date.now() + CALL_DISCONNECT_GRACE_MS);
+    const other = otherInstance();
+    try {
+      await expect(other.onApplicationBootstrap()).resolves.toBeUndefined();
+      expect(repo.calls.get(data.call.id)?.participants[0]).toMatchObject({
+        state: "RECONNECTING",
+        isHost: true,
+        joinAttemptId: ids.attempt,
+        reconnectExpiresAt: deadline,
+      });
+      await vi.advanceTimersByTimeAsync(CALL_DISCONNECT_GRACE_MS - 1);
+      await other.onApplicationBootstrap();
+      expect(repo.calls.get(data.call.id)?.participants[0]).toMatchObject({
+        state: "RECONNECTING",
+        isHost: true,
+        reconnectExpiresAt: deadline,
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(repo.calls.get(data.call.id)?.participants[0]).toMatchObject({
+        state: "LEFT",
+        isHost: false,
+        reconnectExpiresAt: null,
+      });
+      expect(media.remove).toHaveBeenCalledWith(data.call.id, ids.attempt);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
+  it.each([1, -1])(
+    "keeps an existing reconnect deadline at offset %s when a new instance boots",
+    async (offset) => {
+      const data = await seed(true);
+      const deadline = new Date(Date.now() + offset);
+      data.participants[0]!.state = "RECONNECTING";
+      data.participants[0]!.reconnectExpiresAt = deadline;
+      const other = otherInstance();
+      try {
+        await other.onApplicationBootstrap();
+        expect(repo.calls.get(data.call.id)?.participants[0]!.reconnectExpiresAt).toEqual(deadline);
+      } finally {
+        other.onApplicationShutdown();
+      }
+    },
+  );
+
+  it("does not restore leases or timers when the startup backfill fails", async () => {
+    const cause = new SystemError("database", "offline");
+    vi.spyOn(repo, "backfillReconnectDeadlines").mockRejectedValueOnce(cause);
+    const renew = vi.spyOn(repo, "renewLeases");
+    const other = otherInstance();
+    try {
+      await expect(other.onApplicationBootstrap()).rejects.toBe(cause);
+      expect(renew).not.toHaveBeenCalled();
     } finally {
       other.onApplicationShutdown();
     }

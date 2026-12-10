@@ -17,6 +17,7 @@ import { users } from "../../user/schema.js";
 import { toCursorPage } from "../../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
+  CALL_DISCONNECT_GRACE_MS,
   CALL_RING_LOCK_TTL_SECONDS,
   GROUP_CALL_MIN_MEMBERS,
   GROUP_CALL_LEASE_TTL_MS,
@@ -457,6 +458,27 @@ export class GroupCallPgRepository implements GroupCallRepository {
           throw new BusinessError("CALL_USER_BUSY");
         return applyLocked(tx, before, command, timing);
       }),
+    );
+  }
+
+  /** Old group calls stored grace only in RAM; persist one bounded grace before restoring timers. */
+  async backfillReconnectDeadlines(): Promise<void> {
+    await database(() =>
+      this.db
+        .update(callParticipants)
+        .set({
+          reconnectExpiresAt: sql`clock_timestamp() + ${CALL_DISCONNECT_GRACE_MS} * interval '1 millisecond'`,
+        })
+        .where(
+          and(
+            eq(callParticipants.state, "RECONNECTING"),
+            isNull(callParticipants.reconnectExpiresAt),
+            inArray(
+              callParticipants.callId,
+              this.db.select({ id: calls.id }).from(calls).where(openGroup),
+            ),
+          ),
+        ),
     );
   }
 
