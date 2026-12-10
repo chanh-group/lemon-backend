@@ -2,11 +2,18 @@ import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, asc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
-import type { UserRepository } from "./repository.js";
+import type {
+  UserRepository,
+  UserProfile,
+  UserLoginRecord,
+  PublicUserProfile,
+} from "./repository.js";
 import type { NewUser, User } from "./schema.js";
+import type { UserSummary } from "./dto/response.js";
 import { users } from "./schema.js";
-import { toCursorPage } from "../shared.js";
+import { toCursorPage, isUuid } from "../shared.js";
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "../pagination.constants.js";
+import { BusinessError } from "../../utils/errors/business.js";
 import { AUTH_REVOCATION_CHANNEL } from "../auth/constants.js";
 import {
   USER_SEARCH_RANK_FALLBACK,
@@ -18,65 +25,126 @@ function encodeSearchCursor(rank: number, id: string): string {
   return Buffer.from(`${rank}:${id}`).toString("base64url");
 }
 
-function decodeSearchCursor(cursor: string): { rank: number; id: string } | null {
-  try {
-    const [rank, id] = Buffer.from(cursor, "base64url").toString("utf8").split(":");
-    const value = Number(rank);
-    return Number.isInteger(value) && value >= 0 && value <= USER_SEARCH_RANK_MAX && id
-      ? { rank: value, id }
-      : null;
-  } catch {
-    return null;
+function decodeSearchCursor(cursor: string): { rank: number; id: string } {
+  const parts = Buffer.from(cursor, "base64url").toString("utf8").split(":");
+  const [rank, id] = parts;
+  const value = Number(rank);
+  if (
+    parts.length !== 2 ||
+    !/^[0-9]+$/.test(rank ?? "") ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > USER_SEARCH_RANK_MAX ||
+    !id ||
+    !isUuid(id)
+  ) {
+    throw new BusinessError("BAD_REQUEST");
   }
+  return { rank: value, id };
 }
 
-function searchRank(user: Pick<User, "username" | "fullName">, query: string): number {
-  if (user.username === query) return 0;
-  if (user.username.startsWith(query)) return 1;
-  if (user.fullName.toLowerCase().startsWith(query)) return USER_SEARCH_RANK_FULL_NAME_PREFIX;
-  return USER_SEARCH_RANK_FALLBACK;
-}
+const summaryColumns = {
+  id: users.id,
+  username: users.username,
+  fullName: users.fullName,
+  avatarUrl: users.avatarUrl,
+};
+const publicColumns = { ...summaryColumns, bio: users.bio };
+const profileColumns = {
+  ...publicColumns,
+  email: users.email,
+  phone: users.phone,
+  emailVerifiedAt: users.emailVerifiedAt,
+  lastSeenAt: users.lastSeenAt,
+  createdAt: users.createdAt,
+  updatedAt: users.updatedAt,
+};
 
 @Injectable()
 export class UserPgRepository implements UserRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
 
-  async findById(id: string): Promise<User | null> {
+  async findById(id: string): Promise<UserProfile | null> {
     const [result] = await this.db
-      .select()
+      .select(profileColumns)
       .from(users)
       .where(and(eq(users.id, id), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByIds(ids: string[]): Promise<User[]> {
+  async findIdentityById(id: string): Promise<Pick<User, "id"> | null> {
+    const [result] = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findSummaryById(id: string): Promise<UserSummary | null> {
+    const [result] = await this.db
+      .select(summaryColumns)
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findPasswordById(id: string): Promise<Pick<User, "id" | "passwordHash"> | null> {
+    const [result] = await this.db
+      .select({ id: users.id, passwordHash: users.passwordHash })
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findByIds(ids: string[]): Promise<Pick<User, "id" | "isActive">[]> {
     if (ids.length === 0) return [];
     return this.db
-      .select()
+      .select({ id: users.id, isActive: users.isActive })
       .from(users)
       .where(and(inArray(users.id, [...new Set(ids)]), isNull(users.deletedAt)));
   }
 
-  async findByEmail(email: string): Promise<User | null> {
+  async findByEmail(email: string): Promise<Pick<User, "id"> | null> {
     const [result] = await this.db
-      .select()
+      .select({ id: users.id })
       .from(users)
       .where(and(eq(users.email, email.toLowerCase().trim()), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByUsername(username: string): Promise<User | null> {
+  async findByUsername(username: string): Promise<Pick<User, "id"> | null> {
     const [result] = await this.db
-      .select()
+      .select({ id: users.id })
       .from(users)
       .where(and(eq(users.username, username.toLowerCase().trim()), isNull(users.deletedAt)));
     return result ?? null;
   }
 
-  async findByIdentifier(identifier: string): Promise<User | null> {
+  async findPublicByEmail(email: string): Promise<PublicUserProfile | null> {
+    const [result] = await this.db
+      .select(publicColumns)
+      .from(users)
+      .where(and(eq(users.email, email.toLowerCase().trim()), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findPublicByUsername(username: string): Promise<PublicUserProfile | null> {
+    const [result] = await this.db
+      .select(publicColumns)
+      .from(users)
+      .where(and(eq(users.username, username.toLowerCase().trim()), isNull(users.deletedAt)));
+    return result ?? null;
+  }
+
+  async findByIdentifier(identifier: string): Promise<UserLoginRecord | null> {
     const clean = identifier.toLowerCase().trim();
     const [result] = await this.db
-      .select()
+      .select({
+        ...profileColumns,
+        passwordHash: users.passwordHash,
+        isActive: users.isActive,
+        authVersion: users.authVersion,
+      })
       .from(users)
       .where(and(or(eq(users.email, clean), eq(users.username, clean)), isNull(users.deletedAt)));
     return result ?? null;
@@ -89,9 +157,10 @@ export class UserPgRepository implements UserRepository {
     cursor?: string,
     limit = DEFAULT_PAGE_SIZE,
   ) {
-    const clean = query.trim().toLowerCase().replaceAll("%", "\\%").replaceAll("_", "\\_");
-    const pattern = `%${clean}%`;
-    const prefix = `${clean}%`;
+    const clean = query.trim().toLowerCase();
+    const escaped = clean.replace(/[\\%_]/g, "\\$&");
+    const pattern = `%${escaped}%`;
+    const prefix = `${escaped}%`;
     const usernameRank = sql<number>`CASE
       WHEN ${users.username} = ${clean} THEN 0
       WHEN ${users.username} ILIKE ${prefix} THEN 1
@@ -107,8 +176,11 @@ export class UserPgRepository implements UserRepository {
       filters.push(ne(users.id, excludeId));
     }
     if (cursor) {
-      const decoded = decodeSearchCursor(cursor);
-      if (decoded) {
+      if (field === "email") {
+        if (!isUuid(cursor)) throw new BusinessError("BAD_REQUEST");
+        filters.push(gt(users.id, cursor));
+      } else {
+        const decoded = decodeSearchCursor(cursor);
         filters.push(
           or(
             gt(usernameRank, decoded.rank),
@@ -117,24 +189,23 @@ export class UserPgRepository implements UserRepository {
         );
       }
     }
-    const pageSize = Math.min(limit, MAX_PAGE_SIZE);
+    const pageSize = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
     const rows = await this.db
       .select({
-        id: users.id,
-        username: users.username,
-        fullName: users.fullName,
-        avatarUrl: users.avatarUrl,
+        ...summaryColumns,
+        rank: field === "username" ? usernameRank : sql<number>`0`,
       })
       .from(users)
       .where(and(...filters))
       .orderBy(field === "email" ? asc(users.id) : asc(usernameRank), asc(users.id))
       .limit(pageSize + 1);
-    return toCursorPage(rows, pageSize, (user) =>
-      field === "email" ? user.id : encodeSearchCursor(searchRank(user, clean), user.id),
+    const page = toCursorPage(rows, pageSize, (user) =>
+      field === "email" ? user.id : encodeSearchCursor(user.rank, user.id),
     );
+    return { ...page, items: page.items.map(({ rank: _rank, ...user }) => user) };
   }
 
-  async create(data: NewUser): Promise<User> {
+  async create(data: NewUser): Promise<UserProfile> {
     const [result] = await this.db
       .insert(users)
       .values({
@@ -142,7 +213,7 @@ export class UserPgRepository implements UserRepository {
         email: data.email.toLowerCase().trim(),
         username: data.username.toLowerCase().trim(),
       })
-      .returning();
+      .returning(profileColumns);
     return result;
   }
 
@@ -163,12 +234,12 @@ export class UserPgRepository implements UserRepository {
   async updateProfile(
     id: string,
     data: Partial<Pick<User, "fullName" | "avatarUrl" | "bio" | "phone">>,
-  ): Promise<User | null> {
+  ): Promise<UserProfile | null> {
     const [result] = await this.db
       .update(users)
       .set({ ...data, updatedAt: sql`now()` })
       .where(and(eq(users.id, id), isNull(users.deletedAt)))
-      .returning();
+      .returning(profileColumns);
     return result ?? null;
   }
 

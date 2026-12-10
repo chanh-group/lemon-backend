@@ -23,8 +23,8 @@ export class FriendService {
       );
     }
     const [addressee, requester] = await Promise.all([
-      this.userRepo.findById(addresseeId),
-      this.userRepo.findById(requesterId),
+      this.userRepo.findIdentityById(addresseeId),
+      this.userRepo.findSummaryById(requesterId),
     ]);
     if (!addressee) {
       throw new BusinessError("USER_NOT_FOUND");
@@ -116,7 +116,7 @@ export class FriendService {
 
   async blockUser(blockerId: string, targetId: string): Promise<void> {
     if (blockerId === targetId) throw new BusinessError("BAD_REQUEST");
-    if (!(await this.userRepo.findById(targetId))) {
+    if (!(await this.userRepo.findIdentityById(targetId))) {
       throw new BusinessError("USER_NOT_FOUND");
     }
     await this.friendRepo.blockPair(blockerId, targetId);

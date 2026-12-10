@@ -5,6 +5,8 @@ import { v7 as uuidv7 } from "uuid";
 import type { DrizzleDb } from "../../src/configs/database.js";
 import * as schema from "../../src/configs/schema.js";
 import { CallPgRepository } from "../../src/domain/call/pg.js";
+import { MessagePgRepository } from "../../src/domain/message/pg.js";
+import { messages } from "../../src/domain/message/schema.js";
 import { callParticipants, calls, type NewCall } from "../../src/domain/call/schema.js";
 import { conversations } from "../../src/domain/conversation/schema.js";
 import { users } from "../../src/domain/user/schema.js";
@@ -239,6 +241,48 @@ describe.skipIf(!localTestDatabase)("Group call database constraints", () => {
     await db.update(calls).set({ status: "COMPLETED" }).where(eq(calls.id, call.id));
     expect(await repo.updateStatus(call.id, ["COMPLETED"], { status: "COMPLETED" })).toBeNull();
     expect(await repo.hideAllHistoryForUser(callerId)).toBe(false);
+  });
+
+  it("hydrates group call markers with projected kind, joined count and current host", async () => {
+    const [call] = await insertCall({ status: "GROUP_ACTIVE" });
+    const messageId = uuidv7();
+    await db.insert(messages).values({
+      id: messageId,
+      conversationId: groupId,
+      senderId: callerId,
+      kind: "CALL",
+      callId: call.id,
+    });
+    await db.insert(callParticipants).values([
+      { callId: call.id, userId: callerId, state: "JOINED", isHost: true, joinAttemptId: uuidv7() },
+      { callId: call.id, userId: memberId, state: "JOINED", joinAttemptId: uuidv7() },
+    ]);
+    const repo = new MessagePgRepository(db);
+    const marker = await repo.findById(messageId);
+    expect(marker?.call).toMatchObject({
+      id: call.id,
+      kind: "GROUP",
+      status: "GROUP_ACTIVE",
+      calleeId: null,
+      joinedCount: 2,
+      hostUserId: callerId,
+    });
+    expect(marker?.call).not.toHaveProperty("ownerInstanceId");
+    expect(marker?.call).not.toHaveProperty("leaseExpiresAt");
+
+    await db
+      .update(callParticipants)
+      .set({ state: "LEFT", isHost: false })
+      .where(eq(callParticipants.userId, callerId));
+    await db
+      .update(callParticipants)
+      .set({ isHost: true })
+      .where(eq(callParticipants.userId, memberId));
+    expect((await repo.findById(messageId))?.call).toMatchObject({
+      kind: "GROUP",
+      joinedCount: 1,
+      hostUserId: memberId,
+    });
   });
 
   it("cascades participant deletion when a call or participant user is deleted", async () => {

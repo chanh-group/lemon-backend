@@ -75,7 +75,7 @@ export class FileController {
     @Param("fileName") fileName: string,
     @Res() response: Response,
   ) {
-    const user = await this.userService.findById(userId);
+    const user = await this.userService.findSummaryById(userId);
     const url = await this.fileService.getAvatarDownloadUrl(userId, fileName, user?.avatarUrl);
     return response.redirect(HttpStatus.FOUND, url);
   }

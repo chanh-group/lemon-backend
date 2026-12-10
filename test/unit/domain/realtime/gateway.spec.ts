@@ -37,8 +37,7 @@ describe("ChatGateway", () => {
   let isParticipantMock: Mock;
   let getParticipantUserIdsMock: Mock;
   let updateLastSeenMock: Mock;
-  let findAuthUserMock: Mock;
-  let sessionActiveMock: Mock;
+  let findAuthStateMock: Mock;
   let revocationTrackMock: Mock;
   let moduleGetMock: Mock;
 
@@ -76,8 +75,9 @@ describe("ChatGateway", () => {
     isParticipantMock = vi.fn().mockResolvedValue(true);
     getParticipantUserIdsMock = vi.fn().mockResolvedValue([mockUserId, "other-user"]);
     updateLastSeenMock = vi.fn().mockResolvedValue(undefined);
-    findAuthUserMock = vi.fn().mockResolvedValue({ authVersion: 0, isActive: true });
-    sessionActiveMock = vi.fn().mockResolvedValue(true);
+    findAuthStateMock = vi
+      .fn()
+      .mockResolvedValue({ authVersion: 0, isActive: true, sessionActive: true });
     revocationTrackMock = vi.fn().mockReturnValue(vi.fn());
 
     updateWhereMock = vi.fn().mockResolvedValue(undefined);
@@ -118,11 +118,10 @@ describe("ChatGateway", () => {
       } as unknown as import("../../../../src/domain/conversation/pg.js").ConversationPgRepository,
       {
         updateLastSeen: updateLastSeenMock,
-        findById: findAuthUserMock,
       } as unknown as import("../../../../src/domain/user/service.js").UserService,
       mockJwt,
       mockRedis,
-      { isActive: sessionActiveMock } as never,
+      { findAuthState: findAuthStateMock } as never,
       { track: revocationTrackMock } as never,
       { get: moduleGetMock } as never,
       { checkMixedLimit: vi.fn().mockResolvedValue(true) } as never,
@@ -224,7 +223,7 @@ describe("ChatGateway", () => {
       await gateway.handleConnection(client);
       expect(emitMock).toHaveBeenCalledWith("error", { code: "UNAVAILABLE" });
       expect(disconnectMock).toHaveBeenCalledWith(true);
-      expect(findAuthUserMock).not.toHaveBeenCalled();
+      expect(findAuthStateMock).not.toHaveBeenCalled();
     });
     it("rejects a socket when the password has changed since its token was issued", async () => {
       verifyAccessTokenMock.mockResolvedValue({
@@ -232,7 +231,7 @@ describe("ChatGateway", () => {
         authVersion: 0,
         exp: Math.floor(Date.now() / 1000) + 900,
       });
-      findAuthUserMock.mockResolvedValue({ authVersion: 1, isActive: true });
+      findAuthStateMock.mockResolvedValue({ authVersion: 1, isActive: true, sessionActive: true });
       const { client, disconnectMock, emitMock } = createMockSocket({
         auth: { token: "old-token" },
       });
@@ -263,6 +262,42 @@ describe("ChatGateway", () => {
       await expect(join).resolves.toEqual({ success: true, conversationId: mockConvId });
       await gateway.handleDisconnect(client);
       gateway.onApplicationShutdown();
+    });
+
+    it.each([
+      { name: "missing account", state: null },
+      { name: "inactive account", state: { isActive: false, authVersion: 0, sessionActive: true } },
+      { name: "revoked session", state: { isActive: true, authVersion: 0, sessionActive: false } },
+    ])("rejects a $name using the projected authentication state", async ({ state }) => {
+      verifyAccessTokenMock.mockResolvedValue({
+        sub: mockUserId,
+        sid: mockConvId,
+        authVersion: 0,
+        exp: Math.floor(Date.now() / 1000) + 900,
+      });
+      findAuthStateMock.mockResolvedValue(state);
+      const { client, emitMock, disconnectMock, joinMock } = createMockSocket({
+        auth: { token: "token" },
+      });
+      await gateway.handleConnection(client);
+      expect(findAuthStateMock).toHaveBeenCalledExactlyOnceWith(mockUserId, mockConvId);
+      expect(emitMock).toHaveBeenCalledWith("error", { code: "UNAUTHORIZED" });
+      expect(disconnectMock).toHaveBeenCalledWith(true);
+      expect(joinMock).not.toHaveBeenCalled();
+    });
+
+    it("reports unavailable when the projected authentication query fails", async () => {
+      verifyAccessTokenMock.mockResolvedValue({
+        sub: mockUserId,
+        sid: mockConvId,
+        authVersion: 0,
+        exp: Math.floor(Date.now() / 1000) + 900,
+      });
+      findAuthStateMock.mockRejectedValue(new Error("fixture database failure"));
+      const { client, emitMock, disconnectMock } = createMockSocket({ auth: { token: "token" } });
+      await gateway.handleConnection(client);
+      expect(emitMock).toHaveBeenCalledWith("error", { code: "UNAVAILABLE" });
+      expect(disconnectMock).toHaveBeenCalledWith(true);
     });
 
     it("disconnects the socket when its access token expires", async () => {
@@ -574,10 +609,14 @@ describe("ChatGateway", () => {
 
     it("waits for authentication before accepting media-state sent before ready", async () => {
       const handler = installGroupHandler();
-      let releaseUser: (value: { isActive: boolean; authVersion: number }) => void = () => {};
-      findAuthUserMock.mockReturnValue(
+      let releaseState: (value: {
+        isActive: boolean;
+        authVersion: number;
+        sessionActive: boolean;
+      }) => void = () => {};
+      findAuthStateMock.mockReturnValue(
         new Promise((resolve) => {
-          releaseUser = resolve;
+          releaseState = resolve;
         }),
       );
       const { client } = createMockSocket({ auth: { token: "valid-jwt" } });
@@ -589,7 +628,7 @@ describe("ChatGateway", () => {
       });
       await Promise.resolve();
       expect(handler.handleMediaState).not.toHaveBeenCalled();
-      releaseUser({ isActive: true, authVersion: 0 });
+      releaseState({ isActive: true, authVersion: 0, sessionActive: true });
       await connecting;
       expect(await result).toMatchObject({ ok: true });
       gateway.onApplicationShutdown();
@@ -895,11 +934,10 @@ describe("ChatGateway", () => {
         } as unknown as import("../../../../src/domain/conversation/pg.js").ConversationPgRepository,
         {
           updateLastSeen: vi.fn().mockResolvedValue(undefined),
-          findById: findAuthUserMock,
         } as unknown as import("../../../../src/domain/user/service.js").UserService,
         mockJwt,
         null,
-        { isActive: sessionActiveMock } as never,
+        { findAuthState: findAuthStateMock } as never,
         { track: vi.fn().mockReturnValue(vi.fn()) } as never,
         { get: vi.fn().mockReturnValue(undefined) } as never,
         { checkMixedLimit: vi.fn().mockResolvedValue(true) } as never,

@@ -26,6 +26,8 @@ type MockRepo = {
   findById: ReturnType<typeof vi.fn>;
   findByEmail: ReturnType<typeof vi.fn>;
   findByUsername: ReturnType<typeof vi.fn>;
+  findPublicByEmail: ReturnType<typeof vi.fn>;
+  findPublicByUsername: ReturnType<typeof vi.fn>;
   findByIdentifier: ReturnType<typeof vi.fn>;
   search: ReturnType<typeof vi.fn>;
   create: ReturnType<typeof vi.fn>;
@@ -63,6 +65,8 @@ describe("UserService", () => {
       findById: vi.fn(),
       findByEmail: vi.fn(),
       findByUsername: vi.fn(),
+      findPublicByEmail: vi.fn(),
+      findPublicByUsername: vi.fn(),
       findByIdentifier: vi.fn(),
       search: vi.fn(),
       create: vi.fn(),
@@ -99,21 +103,21 @@ describe("UserService", () => {
 
   describe("findByEmail", () => {
     it("calls repo.findByEmail with provided email", async () => {
-      mockRepo.findByEmail.mockResolvedValueOnce(mockUser);
+      mockRepo.findPublicByEmail.mockResolvedValueOnce(mockUser);
 
       const result = await service.findByEmail("lemon@example.com");
       expect(result).toBe(mockUser);
-      expect(mockRepo.findByEmail).toHaveBeenCalledWith("lemon@example.com");
+      expect(mockRepo.findPublicByEmail).toHaveBeenCalledWith("lemon@example.com");
     });
   });
 
   describe("findByUsername", () => {
     it("calls repo.findByUsername with provided username", async () => {
-      mockRepo.findByUsername.mockResolvedValueOnce(mockUser);
+      mockRepo.findPublicByUsername.mockResolvedValueOnce(mockUser);
 
       const result = await service.findByUsername("lemon_user");
       expect(result).toBe(mockUser);
-      expect(mockRepo.findByUsername).toHaveBeenCalledWith("lemon_user");
+      expect(mockRepo.findPublicByUsername).toHaveBeenCalledWith("lemon_user");
     });
   });
 

@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, asc, eq, getTableColumns, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { get_env } from "../../helpers/index.js";
@@ -76,7 +76,12 @@ function isSerializationFailure(error: unknown): boolean {
   return code === "40001";
 }
 
-function revokedMessage(row: MessageTombstone): Message {
+function revokedMessage(
+  row: Pick<
+    MessageTombstone,
+    "id" | "conversationId" | "senderId" | "kind" | "createdAt" | "deletedAt"
+  >,
+): Message {
   return {
     id: row.id,
     conversationId: row.conversationId,
@@ -121,6 +126,68 @@ function toConversationPreview(kind: Message["kind"], body: string | null): stri
   return body ? body.slice(0, MESSAGE_PREVIEW_LENGTH) : ATTACHMENT_PREVIEW_TOKEN;
 }
 
+// Send/retry, write-miss and mutation callers require the complete message source.
+const messageColumns = {
+  id: messages.id,
+  conversationId: messages.conversationId,
+  senderId: messages.senderId,
+  kind: messages.kind,
+  body: messages.body,
+  replyToId: messages.replyToId,
+  storyId: messages.storyId,
+  callId: messages.callId,
+  storyPreview: messages.storyPreview,
+  clientMsgId: messages.clientMsgId,
+  isForwarded: messages.isForwarded,
+  createdAt: messages.createdAt,
+  editedAt: messages.editedAt,
+  deletedAt: messages.deletedAt,
+};
+
+// Attachment domain callers also need bucket/checksum for forwarding and cleanup.
+const attachmentColumns = {
+  id: messageAttachments.id,
+  messageId: messageAttachments.messageId,
+  kind: messageAttachments.kind,
+  bucket: messageAttachments.bucket,
+  objectKey: messageAttachments.objectKey,
+  fileName: messageAttachments.fileName,
+  mimeType: messageAttachments.mimeType,
+  sizeBytes: messageAttachments.sizeBytes,
+  width: messageAttachments.width,
+  height: messageAttachments.height,
+  durationMs: messageAttachments.durationMs,
+  checksum: messageAttachments.checksum,
+  createdAt: messageAttachments.createdAt,
+};
+
+const revokedColumns = {
+  id: messageTombstones.id,
+  conversationId: messageTombstones.conversationId,
+  senderId: messageTombstones.senderId,
+  kind: messageTombstones.kind,
+  createdAt: messageTombstones.createdAt,
+  deletedAt: messageTombstones.deletedAt,
+};
+
+const messageCallColumns = {
+  id: calls.id,
+  kind: calls.kind,
+  callerId: calls.callerId,
+  calleeId: calls.calleeId,
+  media: calls.media,
+  status: calls.status,
+  startedAt: calls.startedAt,
+  answeredAt: calls.answeredAt,
+  endedAt: calls.endedAt,
+  endReason: calls.endReason,
+  durationSecs: calls.durationSecs,
+  joinedCount: sql<number>`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT count(*)::int FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.state} = 'JOINED') ELSE 0 END`,
+  hostUserId: sql<
+    string | null
+  >`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT ${callParticipants.userId} FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.isHost} LIMIT 1) ELSE NULL END`,
+};
+
 @Injectable()
 export class MessagePgRepository implements MessageRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
@@ -147,7 +214,7 @@ export class MessagePgRepository implements MessageRepository {
     },
   ): Promise<CreatedMessageResult | null> {
     const [existing] = await db
-      .select()
+      .select(messageColumns)
       .from(messages)
       .where(
         and(
@@ -159,7 +226,7 @@ export class MessagePgRepository implements MessageRepository {
       .limit(1);
     if (!existing) return null;
     const existingAttachments = await db
-      .select()
+      .select(attachmentColumns)
       .from(messageAttachments)
       .where(eq(messageAttachments.messageId, existing.id));
     return { message: { ...existing, attachments: existingAttachments }, isNew: false };
@@ -226,7 +293,7 @@ export class MessagePgRepository implements MessageRepository {
 
         if (messageData.clientMsgId) {
           const [revokedRetry] = await tx
-            .select()
+            .select(revokedColumns)
             .from(messageTombstones)
             .where(
               and(
@@ -297,7 +364,7 @@ export class MessagePgRepository implements MessageRepository {
             target: [messages.conversationId, messages.senderId, messages.clientMsgId],
             where: sql`${messages.clientMsgId} IS NOT NULL`,
           })
-          .returning();
+          .returning(messageColumns);
 
         if (!newMsg) {
           if (messageData.clientMsgId) {
@@ -385,7 +452,7 @@ export class MessagePgRepository implements MessageRepository {
                 checksum: att.checksum ?? null,
               })),
             )
-            .returning();
+            .returning(attachmentColumns);
           await tx
             .update(messageCleanupJobs)
             .set({ status: "COMPLETE", leaseUntil: null, updatedAt: sql`now()` })
@@ -643,10 +710,6 @@ export class MessagePgRepository implements MessageRepository {
                   conversationId: row.tombstone_conversation_id!,
                   senderId: row.tombstone_sender_id!,
                   kind: row.tombstone_kind!,
-                  // shortcut: revokedMessage drops clientMsgId and contentCategory; substitute
-                  // placeholders until it surfaces either field, then hydrate them for real.
-                  clientMsgId: null,
-                  contentCategory: "UNKNOWN",
                   createdAt: new Date(row.tombstone_created_at!),
                   deletedAt: new Date(row.tombstone_deleted_at!),
                 }),
@@ -990,7 +1053,15 @@ export class MessagePgRepository implements MessageRepository {
         );
 
       const tombstoneRows = await tx
-        .select()
+        .select({
+          message_tombstones: {
+            id: messageTombstones.id,
+            senderId: messageTombstones.senderId,
+            kind: messageTombstones.kind,
+            deletedAt: messageTombstones.deletedAt,
+            contentCategory: messageTombstones.contentCategory,
+          },
+        })
         .from(messageTombstones)
         .innerJoin(
           conversationParticipants,
@@ -1076,10 +1147,14 @@ export class MessagePgRepository implements MessageRepository {
   }
 
   async findById(messageId: string, includeDetails = true): Promise<MessageWithAttachments | null> {
-    const [msg] = await this.db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
+    const [msg] = await this.db
+      .select(messageColumns)
+      .from(messages)
+      .where(eq(messages.id, messageId))
+      .limit(1);
     if (!msg) {
       const [tombstone] = await this.db
-        .select()
+        .select(revokedColumns)
         .from(messageTombstones)
         .where(eq(messageTombstones.id, messageId))
         .limit(1);
@@ -1087,20 +1162,20 @@ export class MessagePgRepository implements MessageRepository {
     }
     if (!includeDetails) return msg;
     const [attachments, reactions, call] = await Promise.all([
-      this.db.select().from(messageAttachments).where(eq(messageAttachments.messageId, messageId)),
-      this.db.select().from(messageReactions).where(eq(messageReactions.messageId, messageId)),
+      this.db
+        .select(attachmentColumns)
+        .from(messageAttachments)
+        .where(eq(messageAttachments.messageId, messageId)),
+      this.db
+        .select({
+          messageId: messageReactions.messageId,
+          userId: messageReactions.userId,
+          emoji: messageReactions.emoji,
+        })
+        .from(messageReactions)
+        .where(eq(messageReactions.messageId, messageId)),
       msg.callId
-        ? this.db
-            .select({
-              ...getTableColumns(calls),
-              joinedCount: sql<number>`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT count(*)::int FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.state} = 'JOINED') ELSE 0 END`,
-              hostUserId: sql<
-                string | null
-              >`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT ${callParticipants.userId} FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.isHost} LIMIT 1) ELSE NULL END`,
-            })
-            .from(calls)
-            .where(eq(calls.id, msg.callId))
-            .limit(1)
+        ? this.db.select(messageCallColumns).from(calls).where(eq(calls.id, msg.callId)).limit(1)
         : [],
     ]);
     return { ...msg, attachments, reactions, call: call[0] };
@@ -1112,7 +1187,7 @@ export class MessagePgRepository implements MessageRepository {
     conversationId: string,
   ): Promise<Message | null> {
     const [msg] = await this.db
-      .select({ message: messages })
+      .select({ message: messageColumns })
       .from(messages)
       .innerJoin(
         conversationParticipants,
@@ -1178,7 +1253,7 @@ export class MessagePgRepository implements MessageRepository {
             isNull(messages.deletedAt),
           ),
         )
-        .returning();
+        .returning(messageColumns);
 
       if (!updated) return null;
 
@@ -1254,7 +1329,7 @@ export class MessagePgRepository implements MessageRepository {
             isNull(messages.deletedAt),
           ),
         )
-        .returning();
+        .returning(messageColumns);
 
       if (!deleted) return null;
 
@@ -1393,7 +1468,8 @@ export class MessagePgRepository implements MessageRepository {
       senderId: string;
       sizeBytes: string;
     }>(sql`
-      SELECT candidate.* FROM (
+      SELECT candidate.id, candidate.bucket, candidate."objectKey", candidate."messageId",
+        candidate."conversationId", candidate."senderId", candidate."sizeBytes" FROM (
         SELECT a2.bucket, a2.object_key FROM message_attachments a2
         JOIN messages m2 ON m2.id = a2.message_id AND m2.deleted_at IS NULL
         GROUP BY a2.bucket, a2.object_key HAVING count(*) > 1
@@ -1454,7 +1530,14 @@ export class MessagePgRepository implements MessageRepository {
   async backfillLegacyRevocations(limit: number): Promise<number> {
     return this.db.transaction(async (tx) => {
       const rows = await tx
-        .select()
+        .select({
+          id: messages.id,
+          conversationId: messages.conversationId,
+          senderId: messages.senderId,
+          kind: messages.kind,
+          clientMsgId: messages.clientMsgId,
+          deletedAt: messages.deletedAt,
+        })
         .from(messages)
         .where(sql`${messages.deletedAt} IS NOT NULL AND ${messages.kind}::text <> 'CALL'`)
         .orderBy(asc(messages.id))
@@ -1463,10 +1546,15 @@ export class MessagePgRepository implements MessageRepository {
       if (rows.length === 0) return 0;
       const ids = rows.map((row) => row.id);
       const attachments = await tx
-        .select()
+        .select({
+          messageId: messageAttachments.messageId,
+          kind: messageAttachments.kind,
+          bucket: messageAttachments.bucket,
+          objectKey: messageAttachments.objectKey,
+        })
         .from(messageAttachments)
         .where(inArray(messageAttachments.messageId, ids));
-      const byMessage = new Map<string, MessageAttachment[]>();
+      const byMessage = new Map<string, typeof attachments>();
       for (const attachment of attachments) {
         const list = byMessage.get(attachment.messageId) ?? [];
         list.push(attachment);
@@ -1533,7 +1621,7 @@ export class MessagePgRepository implements MessageRepository {
         .limit(1);
       if (!initial) {
         const [prior] = await tx
-          .select()
+          .select(revokedColumns)
           .from(messageTombstones)
           .where(and(eq(messageTombstones.id, messageId), eq(messageTombstones.senderId, senderId)))
           .limit(1);
@@ -1562,7 +1650,14 @@ export class MessagePgRepository implements MessageRepository {
       if (!participant) return null;
 
       const [message] = await tx
-        .select()
+        .select({
+          id: messages.id,
+          conversationId: messages.conversationId,
+          senderId: messages.senderId,
+          kind: messages.kind,
+          clientMsgId: messages.clientMsgId,
+          deletedAt: messages.deletedAt,
+        })
         .from(messages)
         .where(
           and(
@@ -1576,7 +1671,7 @@ export class MessagePgRepository implements MessageRepository {
         .limit(1);
       if (!message) {
         const [prior] = await tx
-          .select()
+          .select(revokedColumns)
           .from(messageTombstones)
           .where(and(eq(messageTombstones.id, messageId), eq(messageTombstones.senderId, senderId)))
           .limit(1);
@@ -1625,7 +1720,7 @@ export class MessagePgRepository implements MessageRepository {
           deletedAt: revokedAt,
         })
         .onConflictDoNothing()
-        .returning();
+        .returning(revokedColumns);
       if (!tombstone) throw new BusinessError("CONFLICT");
 
       if (attachments.length > 0) {
@@ -1680,7 +1775,7 @@ export class MessagePgRepository implements MessageRepository {
       const target = await this.lockReactionTarget(tx, userId, messageId);
 
       const [existing] = await tx
-        .select()
+        .select({ emoji: messageReactions.emoji })
         .from(messageReactions)
         .where(and(eq(messageReactions.messageId, messageId), eq(messageReactions.userId, userId)))
         .limit(1);

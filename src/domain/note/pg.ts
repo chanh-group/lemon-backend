@@ -8,6 +8,17 @@ import { users } from "../user/schema.js";
 import { notes, type Note } from "./schema.js";
 import type { NoteRepository } from "./repository.js";
 
+// All seven fields are used by the Note DTO and feed.
+const noteColumns = {
+  id: notes.id,
+  userId: notes.userId,
+  content: notes.content,
+  background: notes.background,
+  createdAt: notes.createdAt,
+  updatedAt: notes.updatedAt,
+  expiresAt: notes.expiresAt,
+};
+
 @Injectable()
 export class NotePgRepository implements NoteRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
@@ -33,13 +44,13 @@ export class NotePgRepository implements NoteRepository {
           updatedAt: sql`now()`,
         },
       })
-      .returning();
+      .returning(noteColumns);
     return row;
   }
 
   async findActiveByUserId(userId: string): Promise<Note | null> {
     const rows = await this.db
-      .select()
+      .select(noteColumns)
       .from(notes)
       .where(and(eq(notes.userId, userId), gt(notes.expiresAt, sql`now()`)))
       .limit(1);
@@ -52,7 +63,7 @@ export class NotePgRepository implements NoteRepository {
 
     return await this.db
       .select({
-        note: notes,
+        note: noteColumns,
         user: {
           id: users.id,
           username: users.username,

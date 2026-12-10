@@ -8,6 +8,8 @@ import type { StoryReactionKind } from "./constants.js";
 import type { UserSummary } from "../user/dto/response.js";
 import type { CursorPage } from "../shared.js";
 
+export type StoryFeedItem = Omit<Story, "mediaSizeBytes" | "deletedAt">;
+
 export type PurgeableStory = {
   id: string;
   objectKey: string | null;
@@ -49,7 +51,7 @@ export interface StoryRepository {
     data: Partial<Pick<Story, "caption" | "background" | "allowReplies" | "allowReactions">>,
   ): Promise<Story | null>;
   findActiveById(id: string): Promise<Story | null>;
-  findActiveByUserIds(userIds: string[], viewerId?: string): Promise<Story[]>;
+  findActiveByUserIds(userIds: string[], viewerId?: string): Promise<StoryFeedItem[]>;
   findUsersByIds(userIds: string[]): Promise<Map<string, UserSummary>>;
   isAcceptedFriend(userAId: string, userBId: string): Promise<boolean>;
   findViewersByStoryId(

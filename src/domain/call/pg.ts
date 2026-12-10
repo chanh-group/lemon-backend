@@ -52,6 +52,24 @@ function mapRow(row: {
   };
 }
 
+// Call lifecycle, terminal markers and CallWithUsers consume these fields.
+const callColumns = {
+  id: calls.id,
+  kind: calls.kind,
+  conversationId: calls.conversationId,
+  callerId: calls.callerId,
+  calleeId: calls.calleeId,
+  media: calls.media,
+  status: calls.status,
+  startedAt: calls.startedAt,
+  answeredAt: calls.answeredAt,
+  endedAt: calls.endedAt,
+  endReason: calls.endReason,
+  ownerInstanceId: calls.ownerInstanceId,
+  leaseExpiresAt: calls.leaseExpiresAt,
+  durationSecs: calls.durationSecs,
+};
+
 @Injectable()
 export class CallPgRepository implements CallRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
@@ -137,7 +155,7 @@ export class CallPgRepository implements CallRepository {
         media: input.media,
         status: input.status ?? "INITIATED",
       })
-      .returning();
+      .returning(callColumns);
 
     if (!inserted) {
       throw new SystemError("database", "Failed to insert direct call");
@@ -153,7 +171,7 @@ export class CallPgRepository implements CallRepository {
   async findById(callId: string): Promise<CallWithUsers | null> {
     const [row] = await this.db
       .select({
-        call: calls,
+        call: callColumns,
         caller: {
           id: callerAlias.id,
           username: callerAlias.username,
@@ -186,7 +204,7 @@ export class CallPgRepository implements CallRepository {
       and(inArray(calls.status, ["INITIATED", "RINGING"]), gte(calls.startedAt, ringThreshold)),
     );
     const selection = {
-      call: calls,
+      call: callColumns,
       caller: {
         id: callerAlias.id,
         username: callerAlias.username,
@@ -276,7 +294,7 @@ export class CallPgRepository implements CallRepository {
             inArray(calls.status, expectedStatuses),
           ),
         )
-        .returning();
+        .returning(callColumns);
       if (row && TERMINAL_STATUSES.includes(row.status)) await this.insertCallEvents(tx, [row]);
       return row;
     });
@@ -313,7 +331,7 @@ export class CallPgRepository implements CallRepository {
 
     const rows = await this.db
       .select({
-        call: calls,
+        call: callColumns,
         caller: {
           id: callerAlias.id,
           username: callerAlias.username,
@@ -362,7 +380,7 @@ export class CallPgRepository implements CallRepository {
 
     const rows = await this.db
       .select({
-        call: calls,
+        call: callColumns,
         caller: {
           id: callerAlias.id,
           username: callerAlias.username,
@@ -408,7 +426,7 @@ export class CallPgRepository implements CallRepository {
             lt(calls.startedAt, thresholdDate),
           ),
         )
-        .returning();
+        .returning(callColumns);
 
       const staleAcceptedRows = await tx
         .update(calls)
@@ -424,7 +442,7 @@ export class CallPgRepository implements CallRepository {
             lte(acceptedAt, activeThreshold),
           ),
         )
-        .returning();
+        .returning(callColumns);
 
       const terminalCalls = [...staleRingingRows, ...staleAcceptedRows];
       await this.insertCallEvents(tx, terminalCalls);

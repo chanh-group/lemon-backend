@@ -18,7 +18,7 @@ export interface MessageReactionResult {
 
 export type MessageWithAttachments = Message & {
   attachments?: MessageAttachment[];
-  reactions?: MessageReaction[];
+  reactions?: ReactionResponseSource[];
   call?: MessageResponseSource["call"];
 };
 
