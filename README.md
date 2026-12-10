@@ -80,6 +80,19 @@ Xem đầy đủ ở `.env.example`. Các biến quan trọng:
 
 Đọc env trong code luôn qua helper `get_env()` (`src/helpers/index.ts`) — thiếu biến bắt buộc là crash ngay lúc boot, không fail âm thầm.
 
+### Docker Compose production
+
+Sao chép `.env.example` thành `.env` và cấu hình các secret, S3, SMTP và URL cho môi trường production. Ngoài các biến ứng dụng, `docker-compose.prod.yml` yêu cầu `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `NODE_IP` và `LIVEKIT_PUBLIC_URL` không rỗng. Dùng thông tin PostgreSQL an toàn cho URL vì Compose ghép trực tiếp chúng vào `DATABASE_URL`. Thay LiveKit key/secret mẫu bằng thông tin riêng đủ mạnh (secret ít nhất 32 bytes).
+
+`NODE_IP` là địa chỉ IP công khai của máy LiveKit; `LIVEKIT_PUBLIC_URL` là URL WebSocket công khai (`wss://...`) mà client truy cập qua proxy TLS. Hai biến này chỉ cần cho production Compose; không đặt `LIVEKIT_PUBLIC_URL` trong môi trường local nếu muốn giữ fallback hiện tại. API và LiveKit dùng chung key/secret trong `.env`.
+
+Kiểm tra cấu hình rồi triển khai (không chia sẻ output của `config` vì có thể chứa secret):
+
+```bash
+docker compose -f docker-compose.prod.yml config --quiet
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
 ## Storage (S3)
 
 Media (story/note) upload trực tiếp lên S3-compatible storage bằng presigned URL. Cấu hình qua env (để trống ở dev cũng boot được — presign/verify sẽ fail closed 503):

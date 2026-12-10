@@ -76,32 +76,33 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       const staleCalls = await this.callRepo.cleanupStaleCalls();
       if (staleCalls.length > 0) {
         this.logger.log(`Cleaned up ${staleCalls.length} stale call(s)`);
-        for (const call of staleCalls) {
-          this.realtimeService.emitCallHistoryUpdated(call.id, call.callerId, call.calleeId);
-          this.realtimeService.emitCallTimelineUpdated(
-            call.conversationId,
-            call.id,
-            call.callerId,
-            call.calleeId,
-          );
-          if (
-            call.status === CALL_STATUS.COMPLETED &&
-            call.endReason === CALL_END_REASON.MAX_DURATION
-          ) {
-            this.realtimeService.emitCallEnded(call.id, call.callerId, call.calleeId, {
-              callId: call.id,
-              reason: CALL_END_REASON.MAX_DURATION,
-              durationSecs: call.durationSecs ?? 0,
-            });
-            this.realtimeService.leaveCall([call.callerId, call.calleeId], call.id);
-          }
-        }
-        await Promise.allSettled(
-          staleCalls.flatMap((call) => [
-            this.cache.releaseLock(activeCallUserKey(call.callerId), call.id),
-            this.cache.releaseLock(activeCallUserKey(call.calleeId), call.id),
-            this.deleteLiveKitRoom(call.id),
-          ]),
+        await Promise.all(
+          staleCalls.map(async (call) => {
+            const events: Array<() => void> = [];
+            if (
+              call.status === CALL_STATUS.COMPLETED &&
+              call.endReason === CALL_END_REASON.MAX_DURATION
+            ) {
+              events.push(() =>
+                this.realtimeService.emitCallEnded(call.id, call.callerId, call.calleeId, {
+                  callId: call.id,
+                  reason: CALL_END_REASON.MAX_DURATION,
+                  durationSecs: call.durationSecs ?? 0,
+                }),
+              );
+            }
+            try {
+              await this.finalizeCall(
+                call.id,
+                call.conversationId,
+                call.callerId,
+                call.calleeId,
+                events,
+              );
+            } catch (err) {
+              this.logger.warn(`Failed to finalize stale call ${call.id}`, { err });
+            }
+          }),
         );
       }
     } catch (err) {
@@ -236,21 +237,26 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     const callId = uuidv7();
 
     const callerLockKey = activeCallUserKey(callerId);
-    const callerLocked = await this.cache.tryAcquireLock(
-      callerLockKey,
-      callId,
-      CALL_RING_LOCK_TTL_SECONDS,
-    );
+    const callerLocked = await this.cache
+      .tryAcquireLock(callerLockKey, callId, CALL_RING_LOCK_TTL_SECONDS)
+      .catch(async (err: unknown) => {
+        await this.cache.releaseLock(callerLockKey, callId).catch(() => {});
+        throw err;
+      });
     if (!callerLocked) {
       throw new BusinessError("CALL_USER_BUSY");
     }
 
     const calleeLockKey = activeCallUserKey(calleeId);
-    const calleeLocked = await this.cache.tryAcquireLock(
-      calleeLockKey,
-      callId,
-      CALL_RING_LOCK_TTL_SECONDS,
-    );
+    const calleeLocked = await this.cache
+      .tryAcquireLock(calleeLockKey, callId, CALL_RING_LOCK_TTL_SECONDS)
+      .catch(async (err: unknown) => {
+        await Promise.allSettled([
+          this.cache.releaseLock(callerLockKey, callId),
+          this.cache.releaseLock(calleeLockKey, callId),
+        ]);
+        throw err;
+      });
     if (!calleeLocked) {
       await this.cache.releaseLock(callerLockKey, callId).catch((err: unknown) => {
         this.logger.warn("Failed to release caller lock", { callId, err });
@@ -263,7 +269,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       this.callRepo.findActiveCallForUser(callerId),
       this.callRepo.findActiveCallForUser(calleeId),
       this.groupCalls?.hasBusyUsers([callerId, calleeId]) ?? false,
-    ]);
+    ]).catch(async (err: unknown) => {
+      await Promise.allSettled([
+        this.cache.releaseLock(callerLockKey, callId),
+        this.cache.releaseLock(calleeLockKey, callId),
+      ]);
+      throw err;
+    });
 
     if (callerActiveCall || calleeActiveCall || groupBusy) {
       await Promise.allSettled([
@@ -292,8 +304,10 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     }
 
     // Start 45s ringing timer for missed call
-    const ringTimer = setTimeout(async () => {
-      await this.handleRingingTimeout(callId);
+    const ringTimer = setTimeout(() => {
+      void this.handleRingingTimeout(callId).catch((err) => {
+        this.logger.error(`Failed to time out ringing call ${callId}`, { err });
+      });
     }, CALL_RING_TIMEOUT_MS);
     ringTimer.unref();
     this.ringingTimers.set(callId, ringTimer);
@@ -432,27 +446,14 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_INVALID_STATE");
     }
 
-    this.clearCallTimers(callId);
-
-    await Promise.allSettled([
-      this.cache.releaseLock(activeCallUserKey(updated.callerId), callId),
-      this.cache.releaseLock(activeCallUserKey(updated.calleeId), callId),
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallRejected(updated.callerId, {
+          callId,
+          rejectedBy: calleeId,
+          reason,
+        }),
     ]);
-
-    this.realtimeService.emitCallRejected(updated.callerId, {
-      callId,
-      rejectedBy: calleeId,
-      reason,
-    });
-    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
-    this.realtimeService.emitCallTimelineUpdated(
-      updated.conversationId,
-      callId,
-      updated.callerId,
-      updated.calleeId,
-    );
-    this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
-    await this.deleteLiveKitRoom(callId);
 
     return toCallResponse(updated);
   }
@@ -481,26 +482,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_INVALID_STATE");
     }
 
-    this.clearCallTimers(callId);
-
-    await Promise.allSettled([
-      this.cache.releaseLock(activeCallUserKey(updated.callerId), callId),
-      this.cache.releaseLock(activeCallUserKey(updated.calleeId), callId),
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallCancelled(updated.calleeId, {
+          callId,
+          cancelledBy: callerId,
+        }),
     ]);
-
-    this.realtimeService.emitCallCancelled(updated.calleeId, {
-      callId,
-      cancelledBy: callerId,
-    });
-    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
-    this.realtimeService.emitCallTimelineUpdated(
-      updated.conversationId,
-      callId,
-      updated.callerId,
-      updated.calleeId,
-    );
-    this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
-    await this.deleteLiveKitRoom(callId);
 
     return toCallResponse(updated);
   }
@@ -546,34 +534,21 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       return toCallResponse((await this.callRepo.findById(callId)) ?? call);
     }
 
-    this.clearCallTimers(callId);
-
-    await Promise.allSettled([
-      this.cache.releaseLock(activeCallUserKey(updated.callerId), callId),
-      this.cache.releaseLock(activeCallUserKey(updated.calleeId), callId),
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
+          callId,
+          endedBy: userId,
+          reason:
+            reason ??
+            (early
+              ? earlyStatus === CALL_STATUS.CANCELLED
+                ? CALL_STATUS.CANCELLED
+                : CALL_END_REASON.USER_DECLINED
+              : CALL_END_REASON.NORMAL),
+          durationSecs: updated.durationSecs ?? 0,
+        }),
     ]);
-
-    this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
-      callId,
-      endedBy: userId,
-      reason:
-        reason ??
-        (early
-          ? earlyStatus === CALL_STATUS.CANCELLED
-            ? CALL_STATUS.CANCELLED
-            : CALL_END_REASON.USER_DECLINED
-          : CALL_END_REASON.NORMAL),
-      durationSecs: updated.durationSecs ?? 0,
-    });
-    this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
-    this.realtimeService.emitCallTimelineUpdated(
-      updated.conversationId,
-      callId,
-      updated.callerId,
-      updated.calleeId,
-    );
-    this.realtimeService.leaveCall([updated.callerId, updated.calleeId], callId);
-    await this.deleteLiveKitRoom(callId);
 
     return toCallResponse(updated);
   }
@@ -584,20 +559,46 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     conversationId: string,
     callerId: string,
     calleeId: string,
+    events: Array<() => void> = [],
   ): Promise<void> {
-    this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId);
-    this.realtimeService.emitCallTimelineUpdated(conversationId, callId, callerId, calleeId);
-    const ringTimer = this.ringingTimers.get(callId);
-    if (ringTimer) {
-      clearTimeout(ringTimer);
-      this.ringingTimers.delete(callId);
-    }
-    await Promise.allSettled([
-      this.cache.releaseLock(activeCallUserKey(callerId), callId),
-      this.cache.releaseLock(activeCallUserKey(calleeId), callId),
+    let failure: unknown;
+    let failed = false;
+    const attempt = (action: () => void) => {
+      try {
+        action();
+      } catch (err) {
+        if (!failed) {
+          failure = err;
+          failed = true;
+        } else {
+          this.logger.warn("Additional call finalization failure", { callId, err });
+        }
+      }
+    };
+    this.clearCallTimers(callId);
+    const lockResults = await Promise.allSettled([
+      Promise.resolve().then(() => this.cache.releaseLock(activeCallUserKey(callerId), callId)),
+      Promise.resolve().then(() => this.cache.releaseLock(activeCallUserKey(calleeId), callId)),
     ]);
-    this.realtimeService.leaveCall([callerId, calleeId], callId);
-    await this.deleteLiveKitRoom(callId);
+    for (const result of lockResults) {
+      if (result.status === "rejected") {
+        this.logger.warn("Failed to release call lock", { callId, err: result.reason });
+      }
+    }
+    for (const event of events) attempt(event);
+    attempt(() => this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId));
+    attempt(() =>
+      this.realtimeService.emitCallTimelineUpdated(conversationId, callId, callerId, calleeId),
+    );
+    attempt(() => this.realtimeService.leaveCall([callerId, calleeId], callId));
+    try {
+      await this.deleteLiveKitRoom(callId);
+    } catch (err) {
+      attempt(() => {
+        throw err;
+      });
+    }
+    if (failed) throw failure;
   }
 
   async handleRingingTimeout(callId: string): Promise<void> {
@@ -615,20 +616,22 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     if (!updated) return;
 
-    this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
-      callId,
-      reason: CALL_END_REASON.MISSED_TIMEOUT,
-      durationSecs: 0,
-    });
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
+          callId,
+          reason: CALL_END_REASON.MISSED_TIMEOUT,
+          durationSecs: 0,
+        }),
 
-    this.realtimeService.emitCallMissed(updated.calleeId, {
-      callId,
-      callerId: updated.callerId,
-      media: updated.media,
-      reason: CALL_END_REASON.MISSED_TIMEOUT,
-    });
-
-    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
+      () =>
+        this.realtimeService.emitCallMissed(updated.calleeId, {
+          callId,
+          callerId: updated.callerId,
+          media: updated.media,
+          reason: CALL_END_REASON.MISSED_TIMEOUT,
+        }),
+    ]);
   }
 
   async handleUserDisconnect(userId: string): Promise<void> {
@@ -734,11 +737,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       return;
     }
 
-    this.realtimeService.emitCallCancelled(updated.calleeId, {
-      callId,
-      cancelledBy: callerId,
-    });
-    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallCancelled(updated.calleeId, {
+          callId,
+          cancelledBy: callerId,
+        }),
+    ]);
   }
 
   /**
@@ -759,20 +764,22 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     // Call was answered / rejected / cancelled during the grace period.
     if (!updated) return;
 
-    this.realtimeService.emitCallMissed(updated.callerId, {
-      callId,
-      callerId: updated.callerId,
-      media: updated.media,
-      reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
-    });
+    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
+      () =>
+        this.realtimeService.emitCallMissed(updated.callerId, {
+          callId,
+          callerId: updated.callerId,
+          media: updated.media,
+          reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
+        }),
 
-    this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
-      callId,
-      reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
-      durationSecs: 0,
-    });
-
-    await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
+      () =>
+        this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
+          callId,
+          reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
+          durationSecs: 0,
+        }),
+    ]);
   }
 
   async handleUserReconnect(userId: string): Promise<void> {

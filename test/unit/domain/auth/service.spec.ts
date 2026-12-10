@@ -117,7 +117,7 @@ describe("AuthService", () => {
       findByUsername: vi.fn(),
       findByIdentifier: vi.fn(),
       create: vi.fn(),
-      updatePasswordHash: vi.fn(),
+      updatePasswordHash: vi.fn().mockResolvedValue(true),
       updateProfile: vi.fn(),
       updateLastSeen: vi.fn(),
       softDelete: vi.fn(),
@@ -212,7 +212,7 @@ describe("AuthService", () => {
       expect(await cacheStore.getRaw(resetKey)).toBeNull();
       expect(await cacheStore.getRaw(signupOtpKey(email))).toBe(signupOtp);
       expect(mockUserRepo.updatePasswordHash).toHaveBeenCalledWith(mockUser.id, "reset-hash");
-      expect(revokeAllMock).toHaveBeenCalledWith(mockUser.id);
+      expect(revokeAllMock).not.toHaveBeenCalled();
     });
 
     it("returns true when OTP code matches", async () => {
@@ -392,6 +392,7 @@ describe("AuthService", () => {
         }),
       ).rejects.toBe(hashError);
       expect(mockUserRepo.create).not.toHaveBeenCalled();
+      expect(await cacheStore.getRaw(key)).not.toBeNull();
     });
   });
 
@@ -613,6 +614,11 @@ describe("AuthService", () => {
       );
 
       mockUserRepo.findByEmail.mockResolvedValueOnce(mockUser);
+      const cleanup = vi.spyOn(cacheStore, "revokeRefreshFamily");
+      mockUserRepo.updatePasswordHash.mockImplementationOnce(async () => {
+        await sessions.create(mockUser.id, "new-session", new Date());
+        return true;
+      });
 
       await authService.forgotPasswordReset({
         email: mockUser.email,
@@ -621,6 +627,9 @@ describe("AuthService", () => {
       });
 
       expect(mockUserRepo.updatePasswordHash).toHaveBeenCalledWith(mockUser.id, expect.any(String));
+      expect(revokeAllMock).not.toHaveBeenCalled();
+      expect(await sessions.isActive(mockUser.id, "new-session")).toBe(true);
+      expect(cleanup).toHaveBeenCalledOnce();
     });
 
     it("updates the password only once when reset requests use the same OTP", async () => {
@@ -649,6 +658,7 @@ describe("AuthService", () => {
       vi.spyOn(authService, "hashPassword").mockResolvedValue("hash");
       mockUserRepo.updatePasswordHash.mockImplementation(async () => {
         await cacheStore.setRaw(key, JSON.stringify({ code: "123456", attempts: 0 }), 120);
+        return true;
       });
 
       await authService.forgotPasswordReset({
@@ -692,6 +702,7 @@ describe("AuthService", () => {
       ).rejects.toBe(hashError);
       expect(mockUserRepo.updatePasswordHash).not.toHaveBeenCalled();
       expect(revokeAllMock).not.toHaveBeenCalled();
+      expect(await cacheStore.getRaw(key)).not.toBeNull();
     });
 
     it("does not revoke sessions when the password update fails", async () => {
@@ -740,13 +751,37 @@ describe("AuthService", () => {
 
     it("updates password and revokes all sessions when old password matches", async () => {
       mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
+      const cleanup = vi.spyOn(cacheStore, "revokeRefreshFamily");
+      mockUserRepo.updatePasswordHash.mockImplementationOnce(async () => {
+        await sessions.create(mockUser.id, "new-session", new Date());
+        return true;
+      });
 
       await authService.changePassword(mockUser.id, {
         oldPassword: "MatKhau#123",
         newPassword: "BrandNewPassword#456",
       });
 
-      expect(mockUserRepo.updatePasswordHash).toHaveBeenCalledWith(mockUser.id, expect.any(String));
+      expect(mockUserRepo.updatePasswordHash).toHaveBeenCalledWith(
+        mockUser.id,
+        expect.any(String),
+        mockUser.passwordHash,
+      );
+      expect(revokeAllMock).not.toHaveBeenCalled();
+      expect(await sessions.isActive(mockUser.id, "new-session")).toBe(true);
+      expect(cleanup).toHaveBeenCalledOnce();
+    });
+
+    it("rejects a concurrent password change using an obsolete password", async () => {
+      mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
+      mockUserRepo.updatePasswordHash.mockResolvedValueOnce(false);
+      await expectBusinessError(
+        authService.changePassword(mockUser.id, {
+          oldPassword: "MatKhau#123",
+          newPassword: "NewPassword#456",
+        }),
+        "INVALID_OLD_PASSWORD",
+      );
     });
 
     it("does not revoke sessions when the password update fails", async () => {

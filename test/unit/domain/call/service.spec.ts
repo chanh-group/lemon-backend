@@ -310,6 +310,56 @@ describe("CallService", () => {
       ).rejects.toThrow(new BusinessError("CALL_USER_BUSY"));
     });
 
+    it.each([0, 1])(
+      "releases potentially acquired locks when acquisition %i rejects",
+      async (index) => {
+        const error = new Error("acquire failed");
+        if (index === 1) cacheTryAcquireLockMock.mockResolvedValueOnce(true);
+        cacheTryAcquireLockMock.mockRejectedValueOnce(error);
+        cacheReleaseLockMock.mockRejectedValueOnce(new Error("release failed"));
+
+        await expect(
+          service.initiateCall(callerId, { conversationId: convId, media: "VIDEO" }),
+        ).rejects.toBe(error);
+
+        const token = cacheTryAcquireLockMock.mock.calls[0]![1];
+        expect(cacheReleaseLockMock).toHaveBeenCalledTimes(index + 1);
+        expect(cacheReleaseLockMock).toHaveBeenCalledWith(activeCallUserKey(callerId), token);
+        if (index === 1)
+          expect(cacheReleaseLockMock).toHaveBeenCalledWith(activeCallUserKey(calleeId), token);
+        expect(createCallMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["caller", "callee", "group"])(
+      "releases both locks and preserves the %s busy check error",
+      async (source) => {
+        const error = new Error("busy check failed");
+        if (source === "caller") findActiveCallForUserMock.mockRejectedValueOnce(error);
+        if (source === "callee")
+          findActiveCallForUserMock.mockResolvedValueOnce(null).mockRejectedValueOnce(error);
+        const groupCheck = vi
+          .fn()
+          .mockImplementation(() =>
+            source === "group" ? Promise.reject(error) : Promise.resolve(false),
+          );
+        (service as unknown as { groupCalls: unknown }).groupCalls = { hasBusyUsers: groupCheck };
+        cacheReleaseLockMock.mockRejectedValueOnce(new Error("release failed"));
+
+        await expect(
+          service.initiateCall(callerId, { conversationId: convId, media: "VIDEO" }),
+        ).rejects.toBe(error);
+
+        const token = cacheTryAcquireLockMock.mock.calls[0]![1];
+        expect(findActiveCallForUserMock).toHaveBeenCalledTimes(2);
+        expect(groupCheck).toHaveBeenCalledWith([callerId, calleeId]);
+        expect(cacheReleaseLockMock).toHaveBeenCalledTimes(2);
+        expect(cacheReleaseLockMock).toHaveBeenCalledWith(activeCallUserKey(callerId), token);
+        expect(cacheReleaseLockMock).toHaveBeenCalledWith(activeCallUserKey(calleeId), token);
+        expect(createCallMock).not.toHaveBeenCalled();
+      },
+    );
+
     it("throws CALL_USER_BUSY and releases caller lock when callee is busy", async () => {
       cacheTryAcquireLockMock
         .mockResolvedValueOnce(true) // caller locked
@@ -608,6 +658,123 @@ describe("CallService", () => {
   });
 
   describe("handleRingingTimeout (45s missed call)", () => {
+    it("waits for both locks to be released before notifying clients", async () => {
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      updateStatusMock.mockResolvedValueOnce({ ...mockCall, status: "MISSED" });
+      const started = new Promise<void>((resolve) => {
+        cacheReleaseLockMock.mockImplementationOnce(() => {
+          resolve();
+          return pending;
+        });
+      });
+      const completion = service.handleRingingTimeout(callId);
+      await started;
+      expect(emitCallEndedMock).not.toHaveBeenCalled();
+      expect(emitCallMissedMock).not.toHaveBeenCalled();
+      expect(emitCallHistoryUpdatedMock).not.toHaveBeenCalled();
+      release();
+      await completion;
+      expect(emitCallEndedMock).toHaveBeenCalled();
+      expect(emitCallMissedMock).toHaveBeenCalled();
+    });
+
+    it("logs timer failures without an unhandled rejection", async () => {
+      const log = vi.spyOn(Logger.prototype, "error").mockImplementation(() => {});
+      const initiated = await service.initiateCall(callerId, {
+        conversationId: convId,
+        media: "VIDEO",
+      });
+      const failure = new Error("database unavailable");
+      updateStatusMock.mockRejectedValueOnce(failure);
+
+      await vi.advanceTimersByTimeAsync(45_000);
+
+      expect(log).toHaveBeenCalledWith(`Failed to time out ringing call ${initiated.id}`, {
+        err: failure,
+      });
+      log.mockRestore();
+    });
+
+    it("preserves the first failure while reporting later failures and completing teardown", async () => {
+      const first = new Error("ended failed");
+      const second = new Error("missed failed");
+      const third = new Error("history failed");
+      const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+      const room = vi.spyOn(service, "deleteLiveKitRoom").mockResolvedValue();
+      updateStatusMock.mockResolvedValueOnce({ ...mockCall, status: "MISSED" });
+      emitCallEndedMock.mockImplementationOnce(() => {
+        throw first;
+      });
+      emitCallMissedMock.mockImplementationOnce(() => {
+        throw second;
+      });
+      emitCallHistoryUpdatedMock.mockImplementationOnce(() => {
+        throw third;
+      });
+
+      await expect(service.handleRingingTimeout(callId)).rejects.toBe(first);
+      expect(warn).toHaveBeenCalledWith("Additional call finalization failure", {
+        callId,
+        err: second,
+      });
+      expect(warn).toHaveBeenCalledWith("Additional call finalization failure", {
+        callId,
+        err: third,
+      });
+      expect(emitCallTimelineUpdatedMock).toHaveBeenCalled();
+      expect(cacheReleaseLockMock).toHaveBeenCalledTimes(2);
+      expect(leaveCallMock).toHaveBeenCalled();
+      expect(room).toHaveBeenCalledWith(callId);
+    });
+
+    it("releases locks if a missed-call notification throws", async () => {
+      updateStatusMock.mockResolvedValueOnce({ ...mockCall, status: "MISSED" });
+      emitCallEndedMock.mockImplementationOnce(() => {
+        throw new Error("socket failure");
+      });
+
+      await expect(service.handleRingingTimeout(callId)).rejects.toThrow("socket failure");
+      expect(cacheReleaseLockMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["history", "timeline", "leave"])("cleans up after %s fails", async (step) => {
+      const failure = new Error(`${step} failed`);
+      const room = vi.spyOn(service, "deleteLiveKitRoom").mockResolvedValue();
+      updateStatusMock.mockResolvedValueOnce({ ...mockCall, status: "MISSED" });
+      const failing = {
+        history: emitCallHistoryUpdatedMock,
+        timeline: emitCallTimelineUpdatedMock,
+        leave: leaveCallMock,
+      }[step]!;
+      failing.mockImplementationOnce(() => {
+        throw failure;
+      });
+
+      await expect(service.handleRingingTimeout(callId)).rejects.toBe(failure);
+      expect(emitCallHistoryUpdatedMock).toHaveBeenCalled();
+      expect(emitCallTimelineUpdatedMock).toHaveBeenCalled();
+      expect(cacheReleaseLockMock).toHaveBeenCalledTimes(2);
+      expect(leaveCallMock).toHaveBeenCalled();
+      expect(room).toHaveBeenCalledWith(callId);
+    });
+
+    it("logs lock failures and still releases the other lock and room", async () => {
+      const failure = new Error("cache failed");
+      const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+      const room = vi.spyOn(service, "deleteLiveKitRoom").mockResolvedValue();
+      updateStatusMock.mockResolvedValueOnce({ ...mockCall, status: "MISSED" });
+      cacheReleaseLockMock.mockRejectedValueOnce(failure);
+
+      await expect(service.handleRingingTimeout(callId)).resolves.toBeUndefined();
+      expect(cacheReleaseLockMock).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledWith("Failed to release call lock", { callId, err: failure });
+      expect(leaveCallMock).toHaveBeenCalled();
+      expect(room).toHaveBeenCalledWith(callId);
+    });
+
     it("marks call as MISSED with MISSED_TIMEOUT, releases locks, and notifies both parties", async () => {
       updateStatusMock.mockResolvedValueOnce({
         ...mockCall,
@@ -951,6 +1118,33 @@ describe("CallService", () => {
   });
 
   describe("onApplicationBootstrap", () => {
+    it("continues other stale calls while one is pending and another fails", async () => {
+      const second = { ...mockCall, id: "second" };
+      const third = { ...mockCall, id: "third" };
+      cleanupStaleCallsMock.mockResolvedValueOnce([mockCall, second, third]);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const thirdDone = new Promise<void>((resolve) => {
+        vi.spyOn(service, "deleteLiveKitRoom").mockImplementation(async (id) => {
+          if (id === callId) await pending;
+          if (id === "second") throw new Error("room failure");
+          if (id === "third") resolve();
+        });
+      });
+      const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+      const completion = service.reconcileStaleCalls();
+      await thirdDone;
+      expect(cacheReleaseLockMock).toHaveBeenCalledWith(activeCallUserKey(callerId), "third");
+      expect(emitCallHistoryUpdatedMock).toHaveBeenCalledWith("third", callerId, calleeId);
+      release();
+      await completion;
+      expect(warn).toHaveBeenCalledWith("Failed to finalize stale call second", {
+        err: expect.objectContaining({ message: "room failure" }),
+      });
+    });
+
     it("cleans up stale calls, releases their locks, and deletes their LiveKit room", async () => {
       const deleteLiveKitRoomMock = vi
         .spyOn(service, "deleteLiveKitRoom")

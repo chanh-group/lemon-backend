@@ -28,9 +28,9 @@ services:
     restart: unless-stopped
     environment:
       LIVEKIT_PORT: "7880"
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}"
       LIVEKIT_REDIS_ADDRESS: redis:6379
-      NODE_IP: ${NODE_IP:-221.121.2.109}
+      NODE_IP: ${NODE_IP:?set NODE_IP in .env}
       UDP_PORT: "7882"
     ports:
       - "127.0.0.1:7880:7880"
@@ -63,7 +63,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379
       LIVEKIT_URL: ws://livekit:7880
-      LIVEKIT_PUBLIC_URL: wss://livekit.lnguienl.online
+      LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:?set LIVEKIT_PUBLIC_URL in .env}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

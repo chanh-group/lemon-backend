@@ -162,6 +162,7 @@ describe("FileService", () => {
     expect(presignPutMock).toHaveBeenCalledWith({
       objectKey: result.objectKey,
       mimeType: "image/jpeg",
+      contentLength: 1024,
     });
   });
 
@@ -288,6 +289,11 @@ describe("FileService", () => {
     expect(result.uploadUrl).toBe("https://s3.example/signed");
     expect(result.objectKey).toContain("chat/0193a2b1-0000-7000-8000-000000000001/");
     expect(result.objectKey).toContain("T_i_li_u_B_o_C_o.pdf");
+    expect(presignPutMock).toHaveBeenCalledWith({
+      objectKey: result.objectKey,
+      mimeType: "application/pdf",
+      contentLength: 20 * 1024 * 1024,
+    });
   });
 
   it("rejects chat uploads when the user is not an active conversation member", async () => {

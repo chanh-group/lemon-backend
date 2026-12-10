@@ -15,6 +15,7 @@ import { toCursorPage, isUuid } from "../shared.js";
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "../pagination.constants.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { AUTH_REVOCATION_CHANNEL } from "../auth/constants.js";
+import { authSessions } from "../auth/schema.js";
 import {
   USER_SEARCH_RANK_FALLBACK,
   USER_SEARCH_RANK_FULL_NAME_PREFIX,
@@ -217,17 +218,27 @@ export class UserPgRepository implements UserRepository {
     return result;
   }
 
-  async updatePasswordHash(id: string, hash: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await tx
+  async updatePasswordHash(id: string, hash: string, expectedHash?: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const updated = await tx
         .update(users)
         .set({
           passwordHash: hash,
           authVersion: sql`${users.authVersion} + 1`,
           updatedAt: sql`now()`,
         })
-        .where(and(eq(users.id, id), isNull(users.deletedAt)));
+        .where(
+          and(
+            eq(users.id, id),
+            isNull(users.deletedAt),
+            expectedHash === undefined ? undefined : eq(users.passwordHash, expectedHash),
+          ),
+        )
+        .returning({ id: users.id });
+      if (updated.length === 0) return false;
+      await tx.delete(authSessions).where(eq(authSessions.userId, id));
       await tx.execute(sql`select pg_notify(${AUTH_REVOCATION_CHANNEL}, ${`u:${id}`})`);
+      return true;
     });
   }
 
