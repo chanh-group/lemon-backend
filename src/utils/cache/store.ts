@@ -72,6 +72,8 @@ export interface CacheStore {
   ): Promise<OtpCheckOutcome>;
   /** Atomic lock acquire (`SET NX EX`). Rejects with `CacheError` on infra failure. */
   tryAcquireLock(key: string, token: string, expirationSecs: number): Promise<boolean>;
+  /** Extend an existing lock only while token owns it; missing or stale locks are unchanged. */
+  extendLock(key: string, token: string, expirationSecs: number): Promise<boolean>;
   /** Owner-safe release (compare-and-del). Stale token = silent no-op. Rejects with `CacheError` on infra failure. */
   releaseLock(key: string, token: string): Promise<void>;
 }
@@ -97,6 +99,7 @@ export abstract class CacheStoreExt implements CacheStore {
     consume?: boolean,
   ): Promise<OtpCheckOutcome>;
   abstract tryAcquireLock(key: string, token: string, expirationSecs: number): Promise<boolean>;
+  abstract extendLock(key: string, token: string, expirationSecs: number): Promise<boolean>;
   abstract releaseLock(key: string, token: string): Promise<void>;
   abstract publishFeed(
     key: string,

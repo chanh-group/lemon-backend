@@ -75,6 +75,10 @@ class Fake extends CacheStoreExt {
     return this.lock === "grant";
   }
 
+  async extendLock(): Promise<boolean> {
+    return false;
+  }
+
   async releaseLock(_k: string, token: string): Promise<void> {
     if (this.lock === "throw") throw new CacheError("UNLOCK");
     this.released.push(token);

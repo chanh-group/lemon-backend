@@ -191,6 +191,12 @@ export class MemoryCacheService extends CacheStoreExt {
     return true;
   }
 
+  async extendLock(key: string, token: string, expirationSecs: number): Promise<boolean> {
+    if (this.readLive(key) !== token) return false;
+    this.store.set(key, { value: token, expiresAt: Date.now() + expirationSecs * 1000 });
+    return true;
+  }
+
   async releaseLock(key: string, token: string): Promise<void> {
     if (this.readLive(key) !== token) return;
     this.store.delete(key);

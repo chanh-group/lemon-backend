@@ -379,11 +379,21 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     this.clearCallTimers(callId);
 
-    // Extend active call locks to max duration (5 hours) for both participants
-    await Promise.allSettled([
-      this.cache.setRaw(activeCallUserKey(updated.callerId), callId, CALL_ACTIVE_LOCK_TTL_SECONDS),
-      this.cache.setRaw(activeCallUserKey(updated.calleeId), callId, CALL_ACTIVE_LOCK_TTL_SECONDS),
+    // Best effort: never recreate a released lock or overwrite a newer call's owner.
+    const extensions = await Promise.allSettled([
+      this.cache.extendLock(
+        activeCallUserKey(updated.callerId),
+        callId,
+        CALL_ACTIVE_LOCK_TTL_SECONDS,
+      ),
+      this.cache.extendLock(
+        activeCallUserKey(updated.calleeId),
+        callId,
+        CALL_ACTIVE_LOCK_TTL_SECONDS,
+      ),
     ]);
+    if (extensions.some((result) => result.status === "rejected" || !result.value))
+      this.logger.warn("Failed to extend direct call locks", { callId });
 
     let calleeName = calleeId;
     let callerName = updated.callerId;

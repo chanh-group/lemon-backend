@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { Redis } from "ioredis";
 import { describe, expect, it, vi } from "vitest";
 import { CacheError } from "../../../../src/utils/cache/error.js";
 import { OtpCheckOutcome, RotationOutcome } from "../../../../src/utils/cache/types.js";
 import {
+  EXTEND_LOCK_COMMAND,
+  EXTEND_LOCK_LUA,
   CHECK_OTP_COMMAND,
   CHECK_OTP_LUA,
   CREATE_SESSION_COMMAND,
@@ -46,6 +50,44 @@ const ROTATION = {
   ttlSecs: 60,
 };
 
+describe.skipIf(!process.env.TEST_REDIS_URL)("RedisCacheService with Redis", () => {
+  it("extends only the current lock owner without restoring a missing lock", async () => {
+    const redis = new Redis(process.env.TEST_REDIS_URL!);
+    const key = `test:extend-lock:${randomUUID()}`;
+    registerCacheCommands(redis);
+    const service = new RedisCacheService(redis as RedisWithCacheCommands);
+
+    try {
+      expect(await service.extendLock(key, "first", 120)).toBe(false);
+      expect(await redis.exists(key)).toBe(0);
+
+      expect(await service.tryAcquireLock(key, "first", 30)).toBe(true);
+      expect(await service.extendLock(key, "stale", 120)).toBe(false);
+      expect(await redis.get(key)).toBe("first");
+      expect(await redis.ttl(key)).toBeLessThanOrEqual(30);
+      expect(await redis.ttl(key)).toBeGreaterThan(0);
+
+      expect(await service.extendLock(key, "first", 120)).toBe(true);
+      expect(await redis.get(key)).toBe("first");
+      expect(await redis.ttl(key)).toBeGreaterThan(110);
+      expect(await redis.ttl(key)).toBeLessThanOrEqual(120);
+
+      await service.releaseLock(key, "first");
+      expect(await service.tryAcquireLock(key, "second", 30)).toBe(true);
+      expect(await service.extendLock(key, "first", 120)).toBe(false);
+      expect(await redis.get(key)).toBe("second");
+      expect(await redis.ttl(key)).toBeGreaterThan(0);
+      expect(await redis.ttl(key)).toBeLessThanOrEqual(30);
+      expect(await service.extendLock(key, "second", 120)).toBe(true);
+      expect(await redis.ttl(key)).toBeGreaterThan(110);
+      expect(await redis.ttl(key)).toBeLessThanOrEqual(120);
+    } finally {
+      await redis.del(key);
+      await redis.quit();
+    }
+  });
+});
+
 describe("RedisCacheService", () => {
   it("maps rotate 1/0 to Rotated/Stale with KEYS/ARGV in order", async () => {
     const { service, redis } = serviceWith({ rotateRefresh: vi.fn().mockResolvedValue(1) });
@@ -82,13 +124,14 @@ describe("RedisCacheService", () => {
   it("registers all Lua commands", () => {
     const defineCommand = vi.fn();
     registerCacheCommands({ defineCommand });
-    expect(defineCommand).toHaveBeenCalledTimes(6);
+    expect(defineCommand).toHaveBeenCalledTimes(7);
     expect(defineCommand).toHaveBeenCalledWith(ROTATE_REFRESH_COMMAND, { lua: ROTATE_REFRESH_LUA });
     expect(defineCommand).toHaveBeenCalledWith(CREATE_SESSION_COMMAND, { lua: CREATE_SESSION_LUA });
     expect(defineCommand).toHaveBeenCalledWith(REVOKE_SESSION_COMMAND, { lua: REVOKE_SESSION_LUA });
     expect(defineCommand).toHaveBeenCalledWith(REVOKE_FAMILY_COMMAND, { lua: REVOKE_FAMILY_LUA });
     expect(defineCommand).toHaveBeenCalledWith(CHECK_OTP_COMMAND, { lua: CHECK_OTP_LUA });
     expect(defineCommand).toHaveBeenCalledWith(RELEASE_LOCK_COMMAND, { lua: RELEASE_LOCK_LUA });
+    expect(defineCommand).toHaveBeenCalledWith(EXTEND_LOCK_COMMAND, { lua: EXTEND_LOCK_LUA });
   });
 
   it("revokes a family with one Redis command", async () => {
@@ -130,6 +173,20 @@ describe("RedisCacheService", () => {
     expect(redis["set"]).toHaveBeenCalledWith("lock:k", "t", "EX", 60, "NX");
     redis["set"].mockResolvedValue(null);
     expect(await service.tryAcquireLock("lock:k", "t", 60)).toBe(false);
+  });
+
+  it("extends only a matching lock and wraps failures", async () => {
+    const { service, redis } = serviceWith({
+      extendLock: vi
+        .fn()
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(0)
+        .mockRejectedValueOnce(new Error("down")),
+    });
+    expect(await service.extendLock("lock:k", "t", 60)).toBe(true);
+    expect(redis["extendLock"]).toHaveBeenCalledWith(1, "lock:k", "t", 60);
+    expect(await service.extendLock("lock:k", "old", 60)).toBe(false);
+    await expect(service.extendLock("lock:k", "t", 60)).rejects.toBeInstanceOf(CacheError);
   });
 
   it("releaseLock calls the Lua command with the key and token", async () => {
