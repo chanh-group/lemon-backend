@@ -12,6 +12,7 @@ import { groupBusyOwner } from "../../../../../src/domain/call/group/lifecycle.j
 import { ids, callData, joinedData, MemoryGroupRepository } from "./fixtures.js";
 import { CallService } from "../../../../../src/domain/call/service.js";
 import type { CallRepository } from "../../../../../src/domain/call/repository.js";
+import { GROUP_CALL_CLEANUP_RETRY_MS } from "../../../../../src/domain/call/constants.js";
 
 describe("GroupCallService", () => {
   let repo: MemoryGroupRepository;
@@ -213,6 +214,141 @@ describe("GroupCallService", () => {
     expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(
       groupBusyOwner(data.call.id, ids.attempt),
     );
+  });
+
+  it.each(["lock", "participant", "room"] as const)(
+    "retries failed %s cleanup on repeated Leave/End after the DB has committed",
+    async (operation) => {
+      const data = await seed(true);
+      const release = vi.spyOn(cache, "releaseLock");
+      const cause = new SystemError("unavailable", "offline");
+      if (operation === "lock") release.mockRejectedValueOnce(new CacheError("unlock"));
+      if (operation === "participant") media.remove.mockRejectedValueOnce(cause);
+      if (operation === "room") media.deleteRoom.mockRejectedValueOnce(cause);
+      const action = () =>
+        operation === "room"
+          ? service.end(ids.caller, data.call.id, "end")
+          : service.leave(ids.caller, data.call.id, ids.attempt);
+
+      await expect(action()).rejects.toBeInstanceOf(SystemError);
+      expect(repo.calls.get(data.call.id)?.participants[0]?.state).toBe("LEFT");
+      if (operation === "lock")
+        expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(
+          groupBusyOwner(data.call.id, ids.attempt),
+        );
+      const events = realtime.emitGroupCallEvent.mock.calls.length;
+      await expect(action()).resolves.toMatchObject({ myState: "LEFT" });
+      expect(realtime.emitGroupCallEvent).toHaveBeenCalledTimes(events);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+      expect(release).toHaveBeenCalledTimes(
+        operation === "room" ? 3 : operation === "lock" ? 2 : 1,
+      );
+      expect(media.remove).toHaveBeenCalledTimes(
+        operation === "room" ? 0 : operation === "participant" ? 2 : 1,
+      );
+      expect(media.deleteRoom).toHaveBeenCalledTimes(operation === "room" ? 2 : 0);
+      if (operation !== "room")
+        await expect(
+          service.join(ids.caller, data.call.id, {
+            joinAttemptId: uuidv7(),
+            previousJoinAttemptId: ids.attempt,
+          }),
+        ).resolves.toHaveProperty("livekit");
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(release).toHaveBeenCalledTimes(
+        operation === "room" ? 3 : operation === "lock" ? 2 : 1,
+      );
+    },
+  );
+
+  it.each(["lock", "participant", "room"] as const)(
+    "automatically retries failed %s cleanup without another client request",
+    async (operation) => {
+      const data = await seed(true);
+      const release = vi.spyOn(cache, "releaseLock");
+      const cause = new SystemError("unavailable", "offline");
+      if (operation === "lock") release.mockRejectedValueOnce(new CacheError("unlock"));
+      if (operation === "participant") media.remove.mockRejectedValueOnce(cause);
+      if (operation === "room") media.deleteRoom.mockRejectedValueOnce(cause);
+      await expect(
+        operation === "room"
+          ? service.end(ids.caller, data.call.id, "end")
+          : service.leave(ids.caller, data.call.id, ids.attempt),
+      ).rejects.toBeInstanceOf(SystemError);
+      const mutations = repo.mutations.length;
+      const events = realtime.emitGroupCallEvent.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+      expect(release).toHaveBeenCalledTimes(
+        operation === "room" ? 3 : operation === "lock" ? 2 : 1,
+      );
+      expect(media.remove).toHaveBeenCalledTimes(
+        operation === "room" ? 0 : operation === "participant" ? 2 : 1,
+      );
+      expect(media.deleteRoom).toHaveBeenCalledTimes(operation === "room" ? 2 : 0);
+      expect(repo.mutations).toHaveLength(mutations);
+      expect(realtime.emitGroupCallEvent).toHaveBeenCalledTimes(events);
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(release).toHaveBeenCalledTimes(
+        operation === "room" ? 3 : operation === "lock" ? 2 : 1,
+      );
+      expect(media.remove).toHaveBeenCalledTimes(
+        operation === "room" ? 0 : operation === "participant" ? 2 : 1,
+      );
+      expect(media.deleteRoom).toHaveBeenCalledTimes(operation === "room" ? 2 : 0);
+    },
+  );
+
+  it("retries only the old media attempt after the user has joined with a new attempt", async () => {
+    const data = await seed(true);
+    media.remove.mockRejectedValueOnce(new SystemError("unavailable", "offline"));
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    const attemptId = uuidv7();
+    await service.join(ids.caller, data.call.id, {
+      joinAttemptId: attemptId,
+      previousJoinAttemptId: ids.attempt,
+    });
+    await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+    expect(media.remove.mock.calls).toEqual([
+      [data.call.id, ids.attempt],
+      [data.call.id, ids.attempt],
+    ]);
+    expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(
+      groupBusyOwner(data.call.id, attemptId),
+    );
+    expect(repo.calls.get(data.call.id)?.participants[0]).toMatchObject({
+      state: "ACCEPTED",
+      joinAttemptId: attemptId,
+    });
+  });
+
+  it("does not release a replacement lock when retrying cleanup for an older owner", async () => {
+    const data = await seed(true);
+    vi.spyOn(cache, "releaseLock").mockRejectedValueOnce(new CacheError("unlock"));
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    await cache.delete(activeCallUserKey(ids.caller));
+    const newOwner = groupBusyOwner(uuidv7(), uuidv7());
+    await cache.tryAcquireLock(activeCallUserKey(ids.caller), newOwner, 20_000);
+    await service.leave(ids.caller, data.call.id, ids.attempt);
+    expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(newOwner);
+  });
+
+  it("keeps retrying failed cleanup and cancels the retry timer on shutdown", async () => {
+    const data = await seed(true);
+    media.remove.mockRejectedValue(new SystemError("unavailable", "offline"));
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+    expect(media.remove).toHaveBeenCalledTimes(2);
+    service.onApplicationShutdown();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+    expect(media.remove).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the host and joinedAt through reconnect grace and does not let another live tab take over", async () => {
