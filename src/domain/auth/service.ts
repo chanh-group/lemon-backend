@@ -131,17 +131,15 @@ export class AuthService {
       throw new BusinessError("USERNAME_TAKEN");
     }
 
-    const consumeSignupOtp = otp
-      .check(this.cacheStore, otpKey, input.otp, true)
-      .catch((err: unknown): never => {
-        if (err instanceof BusinessError) throw err;
-        this.logger.error("Redis error consuming signup OTP", {
-          action: "auth.signup_consume_error",
-          err: String(err),
-        });
-        throw new SystemError("unavailable", "cache CHECK_OTP failed", { cause: err });
+    const passwordHash = await this.hashPassword(input.password);
+    await otp.check(this.cacheStore, otpKey, input.otp, true).catch((err: unknown): never => {
+      if (err instanceof BusinessError) throw err;
+      this.logger.error("Redis error consuming signup OTP", {
+        action: "auth.signup_consume_error",
+        err: String(err),
       });
-    const [passwordHash] = await Promise.all([this.hashPassword(input.password), consumeSignupOtp]);
+      throw new SystemError("unavailable", "cache CHECK_OTP failed", { cause: err });
+    });
 
     try {
       const createdUser = await this.userRepo.create({
@@ -419,19 +417,19 @@ export class AuthService {
       throw new BusinessError("USER_NOT_FOUND");
     }
 
-    const consumeResetOtp = otp
-      .check(this.cacheStore, key, input.otp, true)
-      .catch((err: unknown): never => {
-        if (err instanceof BusinessError) throw err;
-        this.logger.error("Redis error consuming forgot password OTP", {
-          action: "auth.forgot_reset_consume_error",
-          err: String(err),
-        });
-        throw new SystemError("unavailable", "cache CHECK_OTP failed", { cause: err });
+    const newHash = await this.hashPassword(input.newPassword);
+    await otp.check(this.cacheStore, key, input.otp, true).catch((err: unknown): never => {
+      if (err instanceof BusinessError) throw err;
+      this.logger.error("Redis error consuming forgot password OTP", {
+        action: "auth.forgot_reset_consume_error",
+        err: String(err),
       });
-    const [newHash] = await Promise.all([this.hashPassword(input.newPassword), consumeResetOtp]);
-    await this.userRepo.updatePasswordHash(user.id, newHash);
-    await this.revokeFamily(user.id);
+      throw new SystemError("unavailable", "cache CHECK_OTP failed", { cause: err });
+    });
+    if (!(await this.userRepo.updatePasswordHash(user.id, newHash))) {
+      throw new BusinessError("USER_NOT_FOUND");
+    }
+    await this.revokeCachedFamily(user.id);
 
     this.logger.log("Password reset successfully", {
       action: "auth.password_reset",
@@ -455,8 +453,9 @@ export class AuthService {
     }
 
     const newHash = await this.hashPassword(input.newPassword);
-    await this.userRepo.updatePasswordHash(userId, newHash);
-    await this.revokeFamily(userId);
+    const updated = await this.userRepo.updatePasswordHash(userId, newHash, user.passwordHash);
+    if (!updated) throw new BusinessError("INVALID_OLD_PASSWORD");
+    await this.revokeCachedFamily(userId);
 
     this.logger.log("Password changed successfully and sessions revoked", {
       action: "auth.password_changed",
@@ -470,6 +469,10 @@ export class AuthService {
     } catch (err) {
       throw new SystemError("database", "Session family revocation failed", { cause: err });
     }
+    await this.revokeCachedFamily(userId, extraKeys);
+  }
+
+  private async revokeCachedFamily(userId: string, extraKeys: string[] = []): Promise<void> {
     try {
       const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
       await this.cacheStore.revokeRefreshFamily(sessionKey, [

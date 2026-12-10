@@ -33,6 +33,7 @@ describe("UserPgRepository", () => {
       select: vi.fn(),
       insert: vi.fn(),
       update: vi.fn(),
+      delete: vi.fn(),
       execute: vi.fn().mockResolvedValue(undefined),
     };
     mockDb = {
@@ -207,13 +208,37 @@ describe("UserPgRepository", () => {
     it("updates password hash and updated_at", async () => {
       const updateChain = {
         set: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValueOnce(undefined),
+        where: vi.fn().mockReturnThis(),
+        returning: vi.fn().mockResolvedValueOnce([{ id: mockUser.id }]),
       };
       vi.mocked((mockDb as { update: ReturnType<typeof vi.fn> }).update).mockReturnValueOnce(
         updateChain,
       );
 
-      await expect(repository.updatePasswordHash(mockUser.id, "new_hash")).resolves.toBeUndefined();
+      const where = vi.fn().mockResolvedValue(undefined);
+      vi.mocked((mockDb as { delete: ReturnType<typeof vi.fn> }).delete).mockReturnValue({ where });
+      await expect(repository.updatePasswordHash(mockUser.id, "new_hash")).resolves.toBe(true);
+      expect(where).toHaveBeenCalledOnce();
+      expect(
+        (mockDb as { transaction: ReturnType<typeof vi.fn> }).transaction,
+      ).toHaveBeenCalledOnce();
+    });
+
+    it("propagates session deletion failure without notifying", async () => {
+      const failure = new Error("session deletion failed");
+      const updateChain = {
+        set: vi.fn().mockReturnThis(),
+        where: vi.fn().mockReturnThis(),
+        returning: vi.fn().mockResolvedValue([{ id: mockUser.id }]),
+      };
+      vi.mocked((mockDb as { update: ReturnType<typeof vi.fn> }).update).mockReturnValue(
+        updateChain,
+      );
+      vi.mocked((mockDb as { delete: ReturnType<typeof vi.fn> }).delete).mockReturnValue({
+        where: vi.fn().mockRejectedValue(failure),
+      });
+      await expect(repository.updatePasswordHash(mockUser.id, "new_hash")).rejects.toBe(failure);
+      expect((mockDb as { execute: ReturnType<typeof vi.fn> }).execute).not.toHaveBeenCalled();
     });
   });
 

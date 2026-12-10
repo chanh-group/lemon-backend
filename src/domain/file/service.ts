@@ -133,7 +133,7 @@ export class FileService {
       const { uploadUrl } = await this.storage.presignPut({
         objectKey,
         mimeType: dto.mimeType,
-        ...(dto.kind === "USER_AVATAR" && { contentLength: dto.sizeBytes }),
+        contentLength: dto.sizeBytes,
       });
       if (dto.kind.startsWith("CHAT_")) {
         if (!this.messages && get_env("MESSAGE_CLEANUP_WORKER_ENABLED", "false") === "true")
