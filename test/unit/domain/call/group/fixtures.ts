@@ -7,6 +7,7 @@ import type {
   GroupTiming,
 } from "../../../../../src/domain/call/group/repository.js";
 import {
+  groupCleanupJobs,
   reduceGroupCall,
   GROUP_BUSY_STATES,
 } from "../../../../../src/domain/call/group/lifecycle.js";
@@ -14,9 +15,13 @@ import { BusinessError } from "../../../../../src/utils/errors/business.js";
 import { ids as baseIds, caller } from "../../realtime/fixtures.js";
 import {
   CALL_DISCONNECT_GRACE_MS,
+  CALL_CLEANUP_BATCH_SIZE,
+  CALL_CLEANUP_LEASE_MS,
+  GROUP_CALL_CLEANUP_RETRY_MS,
   GROUP_CALL_LEASE_TTL_MS,
   GROUP_CALL_ORPHAN_GRACE_MS,
 } from "../../../../../src/domain/call/constants.js";
+import type { CallCleanupJob } from "../../../../../src/domain/call/schema.js";
 
 export const ids = { ...baseIds, third: "0193a2b1-0000-7000-8000-000000000004" };
 
@@ -67,6 +72,7 @@ export class MemoryGroupRepository implements GroupCallRepository {
   readonly calls = new Map<string, GroupCallData>();
   readonly hidden = new Set<string>();
   readonly mutations: GroupCommand[] = [];
+  readonly cleanupJobs = new Map<string, CallCleanupJob>();
   findCount = 0;
   fail: Error | undefined;
 
@@ -142,6 +148,33 @@ export class MemoryGroupRepository implements GroupCallRepository {
       ...draft,
       joinedCount: draft.participants.filter((p) => p.state === "JOINED").length,
     };
+    for (const target of groupCleanupJobs(before, after)) {
+      if (
+        [...this.cleanupJobs.values()].some(
+          (job) =>
+            job.callKind === target.callKind &&
+            job.callId === target.callId &&
+            job.operation === target.operation &&
+            job.userId === (target.userId ?? null) &&
+            job.joinAttemptId === (target.joinAttemptId ?? null),
+        )
+      )
+        continue;
+      const job: CallCleanupJob = {
+        id: uuidv7(),
+        callKind: target.callKind,
+        callId: target.callId,
+        userId: target.userId ?? null,
+        joinAttemptId: target.joinAttemptId ?? null,
+        operation: target.operation,
+        attempts: 0,
+        nextAttemptAt: new Date(),
+        leaseToken: null,
+        leaseExpiresAt: null,
+        createdAt: new Date(),
+      };
+      this.cleanupJobs.set(job.id, job);
+    }
     this.calls.set(callId, after);
     return { before, after: this.visible(after), outcome, command };
   }
@@ -153,6 +186,40 @@ export class MemoryGroupRepository implements GroupCallRepository {
       for (const member of data.participants)
         if (member.state === "RECONNECTING" && member.reconnectExpiresAt === null)
           member.reconnectExpiresAt = new Date(Date.now() + CALL_DISCONNECT_GRACE_MS);
+    }
+  }
+
+  async claimCleanupJobs(leaseToken: string, callId?: string) {
+    if (this.fail) throw this.fail;
+    const jobs = [...this.cleanupJobs.values()]
+      .filter(
+        (job) =>
+          job.callKind === "GROUP" &&
+          (!job.leaseExpiresAt || job.leaseExpiresAt.getTime() <= Date.now()) &&
+          (callId ? job.callId === callId : job.nextAttemptAt.getTime() <= Date.now()),
+      )
+      .sort(
+        (a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() || a.id.localeCompare(b.id),
+      )
+      .slice(0, CALL_CLEANUP_BATCH_SIZE);
+    for (const job of jobs) {
+      job.leaseToken = leaseToken;
+      job.leaseExpiresAt = new Date(Date.now() + CALL_CLEANUP_LEASE_MS);
+      job.attempts++;
+    }
+    return jobs.map((job) => ({ ...job }));
+  }
+
+  async settleCleanupJobs(leaseToken: string, completed: string[], failed: string[]) {
+    if (this.fail) throw this.fail;
+    for (const id of completed)
+      if (this.cleanupJobs.get(id)?.leaseToken === leaseToken) this.cleanupJobs.delete(id);
+    for (const id of failed) {
+      const job = this.cleanupJobs.get(id);
+      if (job?.leaseToken !== leaseToken) continue;
+      job.leaseToken = null;
+      job.leaseExpiresAt = null;
+      job.nextAttemptAt = new Date(Date.now() + GROUP_CALL_CLEANUP_RETRY_MS);
     }
   }
 

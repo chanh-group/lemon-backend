@@ -18,6 +18,7 @@ import {
   GROUP_CALL_LEASE_TTL_MS,
   GROUP_CALL_LEASE_HEARTBEAT_MS,
   GROUP_CALL_ORPHAN_GRACE_MS,
+  CALL_CLEANUP_LEASE_MS,
 } from "../../../../../src/domain/call/constants.js";
 
 describe("GroupCallService", () => {
@@ -318,6 +319,197 @@ describe("GroupCallService", () => {
     },
   );
 
+  it.each(["lock", "participant", "room"] as const)(
+    "recovers failed %s cleanup after restarting before retry, including completed calls",
+    async (operation) => {
+      const data = await seed(true);
+      if (operation === "lock")
+        vi.spyOn(cache, "releaseLock").mockRejectedValueOnce(new CacheError("unlock"));
+      if (operation === "participant")
+        media.remove.mockRejectedValueOnce(new SystemError("unavailable", "offline"));
+      if (operation === "room")
+        media.deleteRoom.mockRejectedValueOnce(new SystemError("unavailable", "offline"));
+      await expect(
+        operation === "room"
+          ? service.end(ids.caller, data.call.id, "end")
+          : service.leave(ids.caller, data.call.id, ids.attempt),
+      ).rejects.toBeInstanceOf(SystemError);
+      expect(repo.cleanupJobs.size).toBe(1);
+      expect([...repo.cleanupJobs.values()][0]).toMatchObject({
+        callKind: "GROUP",
+        callId: data.call.id,
+      });
+      service.onApplicationShutdown();
+      const restarted = otherInstance();
+      try {
+        await restarted.onApplicationBootstrap();
+        await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+        expect(repo.cleanupJobs.size).toBe(0);
+        expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+        if (operation === "room") {
+          expect(repo.calls.get(data.call.id)?.call.status).toBe("COMPLETED");
+          await restarted.end(ids.caller, data.call.id, "end");
+          expect(media.deleteRoom).toHaveBeenCalledTimes(2);
+        } else {
+          await expect(
+            restarted.join(ids.caller, data.call.id, {
+              joinAttemptId: uuidv7(),
+              previousJoinAttemptId: ids.attempt,
+            }),
+          ).resolves.toHaveProperty("livekit");
+        }
+      } finally {
+        restarted.onApplicationShutdown();
+      }
+    },
+  );
+
+  it("recovers cleanup when the process stops after committing state but before any side effect", async () => {
+    const data = await seed(true);
+    await repo.mutate(
+      data.call.id,
+      { type: "leave", userId: ids.caller, attemptId: ids.attempt },
+      { now: new Date() },
+    );
+    expect(repo.cleanupJobs.size).toBe(2);
+    expect(media.remove).not.toHaveBeenCalled();
+    service.onApplicationShutdown();
+    const restarted = otherInstance();
+    try {
+      await restarted.onApplicationBootstrap();
+      expect(repo.cleanupJobs.size).toBe(0);
+      expect(media.remove).toHaveBeenCalledExactlyOnceWith(data.call.id, ids.attempt);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+      expect(realtime.emitGroupCallEvent).not.toHaveBeenCalled();
+    } finally {
+      restarted.onApplicationShutdown();
+    }
+  });
+
+  it("reclaims a crashed worker's jobs after its lease expires when two instances restart", async () => {
+    const data = await seed(true);
+    await repo.mutate(
+      data.call.id,
+      { type: "leave", userId: ids.caller, attemptId: ids.attempt },
+      { now: new Date() },
+    );
+    await repo.claimCleanupJobs(uuidv7());
+    service.onApplicationShutdown();
+    const first = otherInstance();
+    const second = otherInstance();
+    try {
+      await Promise.all([first.onApplicationBootstrap(), second.onApplicationBootstrap()]);
+      expect(media.remove).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(CALL_CLEANUP_LEASE_MS);
+      expect(repo.cleanupJobs.size).toBe(0);
+      expect(media.remove).toHaveBeenCalledExactlyOnceWith(data.call.id, ids.attempt);
+    } finally {
+      first.onApplicationShutdown();
+      second.onApplicationShutdown();
+    }
+  });
+
+  it("recovers old-attempt cleanup after restart without releasing or removing a new attempt", async () => {
+    const data = await seed(true);
+    media.remove.mockRejectedValueOnce(new SystemError("unavailable", "offline"));
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    const attemptId = uuidv7();
+    await repo.mutate(
+      data.call.id,
+      { type: "join", userId: ids.caller, attemptId, previousAttemptId: ids.attempt },
+      { now: new Date() },
+    );
+    await cache.tryAcquireLock(
+      activeCallUserKey(ids.caller),
+      groupBusyOwner(data.call.id, attemptId),
+      20_000,
+    );
+    service.onApplicationShutdown();
+    const restarted = otherInstance();
+    try {
+      await restarted.onApplicationBootstrap();
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(media.remove.mock.calls).toEqual([
+        [data.call.id, ids.attempt],
+        [data.call.id, ids.attempt],
+      ]);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(
+        groupBusyOwner(data.call.id, attemptId),
+      );
+      expect(repo.calls.get(data.call.id)?.participants[0]?.joinAttemptId).toBe(attemptId);
+      expect(repo.cleanupJobs.size).toBe(0);
+    } finally {
+      restarted.onApplicationShutdown();
+    }
+  });
+
+  it("repeats already-successful effects safely after an acknowledgement failure and restart", async () => {
+    const data = await seed(true);
+    vi.spyOn(repo, "settleCleanupJobs").mockRejectedValueOnce(
+      new SystemError("database", "offline"),
+    );
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    expect(repo.cleanupJobs.size).toBe(2);
+    expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBeNull();
+    service.onApplicationShutdown();
+    const restarted = otherInstance();
+    try {
+      await restarted.onApplicationBootstrap();
+      await vi.advanceTimersByTimeAsync(CALL_CLEANUP_LEASE_MS);
+      expect(repo.cleanupJobs.size).toBe(0);
+      expect(media.remove).toHaveBeenCalledTimes(2);
+    } finally {
+      restarted.onApplicationShutdown();
+    }
+  });
+
+  it("preserves a replacement Redis owner while recovering an old lock-release job after restart", async () => {
+    const data = await seed(true);
+    vi.spyOn(cache, "releaseLock").mockRejectedValueOnce(new CacheError("unlock"));
+    await expect(service.leave(ids.caller, data.call.id, ids.attempt)).rejects.toBeInstanceOf(
+      SystemError,
+    );
+    await cache.delete(activeCallUserKey(ids.caller));
+    const replacement = groupBusyOwner(uuidv7(), uuidv7());
+    await cache.tryAcquireLock(activeCallUserKey(ids.caller), replacement, 20_000);
+    service.onApplicationShutdown();
+    const restarted = otherInstance();
+    try {
+      await restarted.onApplicationBootstrap();
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(repo.cleanupJobs.size).toBe(0);
+      expect(await cache.getRaw(activeCallUserKey(ids.caller))).toBe(replacement);
+    } finally {
+      restarted.onApplicationShutdown();
+    }
+  });
+
+  it("leaves future direct cleanup jobs for a direct-call worker", async () => {
+    const data = await seed(true);
+    await repo.mutate(
+      data.call.id,
+      { type: "end", userId: ids.caller, mode: "end" },
+      { now: new Date() },
+    );
+    const target = [...repo.cleanupJobs.values()].find((job) => job.operation === "DELETE_ROOM")!;
+    repo.cleanupJobs.clear();
+    const direct = { ...target, callKind: "DIRECT" as const };
+    repo.cleanupJobs.set(direct.id, direct);
+    const other = otherInstance();
+    try {
+      await other.onApplicationBootstrap();
+      await vi.advanceTimersByTimeAsync(GROUP_CALL_CLEANUP_RETRY_MS);
+      expect(repo.cleanupJobs.get(direct.id)).toEqual(direct);
+      expect(media.deleteRoom).not.toHaveBeenCalled();
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
   it("retries only the old media attempt after the user has joined with a new attempt", async () => {
     const data = await seed(true);
     media.remove.mockRejectedValueOnce(new SystemError("unavailable", "offline"));
@@ -546,7 +738,7 @@ describe("GroupCallService", () => {
       status: "COMPLETED",
       durationSecs: 0,
     });
-    expect(vi.getTimerCount()).toBe(1); // Only the service-wide lease heartbeat remains.
+    expect(vi.getTimerCount()).toBe(2); // Service-wide lease and cleanup polling remain.
   });
 
   it("keeps completed known calls in sync, excludes unavailable ones and never returns tokens", async () => {
@@ -661,7 +853,7 @@ describe("GroupCallService", () => {
     await service.onApplicationBootstrap();
     expect(repo.calls.get(data.call.id)?.call.leaseExpiresAt).toEqual(expiry);
     expect(repo.calls.get(data.call.id)?.call.status).toBe("GROUP_INIT");
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2);
     vi.setSystemTime(expiry.getTime() + GROUP_CALL_ORPHAN_GRACE_MS);
     await service.onApplicationBootstrap();
     expect(repo.calls.get(data.call.id)?.call.endReason).toBe("SYSTEM_FAILURE");
@@ -750,16 +942,20 @@ describe("GroupCallService", () => {
     }
   });
 
-  it("does not treat a database error during heartbeat as evidence of an orphan", async () => {
+  it("renews on the next heartbeat after one failure without ending the call", async () => {
     const data = await seed(true);
     vi.spyOn(repo, "renewLeases").mockRejectedValueOnce(new SystemError("database", "offline"));
     await vi.advanceTimersByTimeAsync(GROUP_CALL_LEASE_HEARTBEAT_MS);
     expect(repo.calls.get(data.call.id)?.call.status).toBe("GROUP_ACTIVE");
     expect(media.deleteRoom).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(GROUP_CALL_LEASE_HEARTBEAT_MS);
+    expect(repo.calls.get(data.call.id)?.call).toMatchObject({
+      status: "GROUP_ACTIVE",
+    });
     expect(repo.calls.get(data.call.id)!.call.leaseExpiresAt!.getTime()).toBeGreaterThan(
       Date.now(),
     );
+    expect(media.deleteRoom).not.toHaveBeenCalled();
   });
 
   it("performs membership side effects only after the conversation transaction has returned", async () => {

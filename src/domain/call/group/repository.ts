@@ -1,4 +1,4 @@
-import type { Call, GroupCallParticipant } from "../schema.js";
+import type { Call, CallCleanupJob, GroupCallParticipant } from "../schema.js";
 import type { CallParticipant } from "../types.js";
 import type { CursorPage } from "../../shared.js";
 import type { GroupCallSnapshotResponse } from "../dto/response.js";
@@ -73,6 +73,8 @@ export interface GroupCallRepository {
   findRelevant(userId: string): Promise<GroupCallData[]>;
   mutate(callId: string, command: GroupCommand, timing: GroupTiming): Promise<GroupChange>;
   backfillReconnectDeadlines(): Promise<void>;
+  claimCleanupJobs(leaseToken: string, callId?: string): Promise<CallCleanupJob[]>;
+  settleCleanupJobs(leaseToken: string, completed: string[], failed: string[]): Promise<void>;
   findOrphaned(): Promise<GroupCallData[]>;
   renewLeases(ownerInstanceId: string): Promise<string[]>;
   hasBusyUsers(userIds: readonly string[], exceptCallId?: string): Promise<boolean>;

@@ -9,6 +9,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
@@ -95,6 +96,47 @@ export const calls = pgTable(
 
 export type Call = typeof calls.$inferSelect;
 export type NewCall = typeof calls.$inferInsert;
+
+export const callCleanupOperationEnum = pgEnum("call_cleanup_operation", [
+  "RELEASE_LOCK",
+  "REMOVE_PARTICIPANT",
+  "DELETE_ROOM",
+]);
+
+/** Keep cleanup targets even if a call/user is deleted; these IDs deliberately have no cascade FK. */
+export const callCleanupJobs = pgTable(
+  "call_cleanup_jobs",
+  {
+    id: uuidV7("id").primaryKey(),
+    callKind: callKindEnum("call_kind").notNull(),
+    callId: uuid("call_id").notNull(),
+    userId: uuid("user_id"),
+    joinAttemptId: uuid("join_attempt_id"),
+    operation: callCleanupOperationEnum("operation").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" })
+      .defaultNow()
+      .notNull(),
+    leaseToken: uuid("lease_token"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique("call_cleanup_target_uq")
+      .on(table.callKind, table.callId, table.operation, table.userId, table.joinAttemptId)
+      .nullsNotDistinct(),
+    index("call_cleanup_pending_idx").on(table.callKind, table.nextAttemptAt),
+    check(
+      "call_cleanup_target_chk",
+      sql`(${table.operation} = 'DELETE_ROOM' AND ${table.userId} IS NULL AND ${table.joinAttemptId} IS NULL)
+        OR (${table.operation} IN ('RELEASE_LOCK', 'REMOVE_PARTICIPANT') AND ${table.userId} IS NOT NULL
+          AND (${table.callKind} = 'DIRECT' OR ${table.joinAttemptId} IS NOT NULL))`,
+    ),
+  ],
+);
+
+export type CallCleanupJob = typeof callCleanupJobs.$inferSelect;
+export type NewCallCleanupJob = typeof callCleanupJobs.$inferInsert;
 
 /** Invitation snapshot and media attempts for group calls only; direct calls never write here. */
 export const callParticipants = pgTable(

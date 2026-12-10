@@ -39,16 +39,11 @@ import {
   type GroupMember,
 } from "./repository.js";
 import type { GroupJoinDto } from "../dto/request.js";
+import type { CallCleanupJob } from "../schema.js";
 
 interface SocketBinding extends GroupCallSocketContext {
   callId: string;
   attemptId: string;
-}
-
-interface PendingCleanup {
-  conversationId: string;
-  operations: Map<string, () => Promise<void>>;
-  timer?: ReturnType<typeof setTimeout>;
 }
 
 @Injectable()
@@ -62,12 +57,11 @@ export class GroupCallService
   private readonly logger = new Logger(GroupCallService.name);
   readonly instanceId = uuidv7();
   private leaseTimer?: ReturnType<typeof setTimeout>;
+  private cleanupTimer?: ReturnType<typeof setTimeout>;
   private readonly sockets = new Map<string, string>();
   private readonly bindings = new Map<string, SocketBinding>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  // Keep failed effects separate from DB transitions, including UNCHANGED retries.
-  private readonly pendingCleanups = new Map<string, PendingCleanup>();
   private state: "RUNNING" | "STOPPED" = "RUNNING";
 
   constructor(
@@ -83,18 +77,21 @@ export class GroupCallService
     if (this.leaseTimer) clearTimeout(this.leaseTimer);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
-    for (const cleanup of this.pendingCleanups.values())
-      if (cleanup.timer) clearTimeout(cleanup.timer);
-    this.pendingCleanups.clear();
+    if (this.cleanupTimer) clearTimeout(this.cleanupTimer);
     this.bindings.clear();
     this.sockets.clear();
   }
 
   async onApplicationBootstrap(): Promise<void> {
     if (this.leaseTimer) clearTimeout(this.leaseTimer);
+    if (this.cleanupTimer) clearTimeout(this.cleanupTimer);
     await this.repo.backfillReconnectDeadlines();
     await this.maintainLeases();
+    await this.cleanup().catch((err: unknown) => {
+      this.logger.error("Group call cleanup recovery failed", { err });
+    });
     this.scheduleLeaseHeartbeat();
+    this.scheduleCleanupRetry();
   }
 
   private async maintainLeases(): Promise<void> {
@@ -537,7 +534,6 @@ export class GroupCallService
   private async committed(change: GroupChange): Promise<void> {
     this.record(change);
     this.schedule(change.after);
-    this.enqueueCleanup(change);
     const revoked = change.command.type === "revoke" ? change.command.userIds : [];
     if (revoked.length) this.realtime.leaveCall([...revoked], change.after.call.id);
     emitGroupChange(this.realtime, change);
@@ -549,68 +545,47 @@ export class GroupCallService
     await this.cleanup(change.after.call.id);
   }
 
-  private enqueueCleanup(change: GroupChange): void {
-    const { id: callId, conversationId } = change.after.call;
-    const pending = this.pendingCleanups.get(callId) ?? {
-      conversationId,
-      operations: new Map<string, () => Promise<void>>(),
-    };
-    const released = change.before.participants.filter(
-      (member) =>
-        member.joinAttemptId &&
-        GROUP_BUSY_STATES.has(member.state) &&
-        !change.after.participants.some(
-          (after) =>
-            after.userId === member.userId &&
-            after.joinAttemptId === member.joinAttemptId &&
-            GROUP_BUSY_STATES.has(after.state),
-        ),
-    );
-    const closed = change.after.call.status === "COMPLETED";
-    for (const member of released) {
-      const { userId, joinAttemptId } = member;
-      const attemptId = joinAttemptId!;
-      pending.operations.set(`lock:${userId}:${attemptId}`, () =>
-        this.cache.releaseLock(activeCallUserKey(userId), groupBusyOwner(callId, attemptId)),
-      );
-      if (!closed)
-        pending.operations.set(`media:${userId}:${attemptId}`, () =>
-          this.media.remove(callId, attemptId),
-        );
-    }
-    if (closed && change.outcome === "CHANGED")
-      pending.operations.set("room", () => this.media.deleteRoom(callId));
-    if (pending.operations.size) this.pendingCleanups.set(callId, pending);
-  }
-
-  private async cleanup(callId: string): Promise<void> {
-    const pending = this.pendingCleanups.get(callId);
-    if (!pending) return;
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.timer = undefined;
-    const operations = [...pending.operations];
-    const results = await Promise.allSettled(operations.map(async ([, operation]) => operation()));
+  private async cleanup(callId?: string): Promise<void> {
+    if (this.state === "STOPPED") return;
+    const leaseToken = uuidv7();
+    const jobs = await this.repo.claimCleanupJobs(leaseToken, callId);
+    if (!jobs.length) return;
+    const results = await Promise.allSettled(jobs.map((job) => this.performCleanup(job)));
+    const completed: string[] = [];
+    const failedIds: string[] = [];
     for (const [index, result] of results.entries())
-      if (result.status === "fulfilled") pending.operations.delete(operations[index]![0]);
-    if (!pending.operations.size) this.pendingCleanups.delete(callId);
+      (result.status === "fulfilled" ? completed : failedIds).push(jobs[index]!.id);
+    await this.repo.settleCleanupJobs(leaseToken, completed, failedIds);
     const failed = results.find((result) => result.status === "rejected");
     if (failed?.status === "rejected") {
-      this.scheduleCleanupRetry(callId, pending);
       throw new SystemError("unavailable", "Group call cleanup failed after commit", {
         cause: failed.reason,
       });
     }
   }
 
-  private scheduleCleanupRetry(callId: string, pending: PendingCleanup): void {
-    if (this.state === "STOPPED" || pending.timer) return;
-    pending.timer = setTimeout(() => {
-      pending.timer = undefined;
-      this.run(pending.conversationId, () => this.cleanup(callId)).catch((err: unknown) => {
-        this.logger.error("Group call cleanup retry failed", { err });
-      });
+  private async performCleanup(job: CallCleanupJob): Promise<void> {
+    if (job.callKind !== "GROUP") throw new SystemError("database", "Invalid group cleanup job");
+    if (job.operation === "DELETE_ROOM") return this.media.deleteRoom(job.callId);
+    if (!job.userId || !job.joinAttemptId)
+      throw new SystemError("database", "Group cleanup attempt is missing");
+    if (job.operation === "REMOVE_PARTICIPANT")
+      return this.media.remove(job.callId, job.joinAttemptId);
+    await this.cache.releaseLock(
+      activeCallUserKey(job.userId),
+      groupBusyOwner(job.callId, job.joinAttemptId),
+    );
+  }
+
+  private scheduleCleanupRetry(): void {
+    if (this.state === "STOPPED") return;
+    this.cleanupTimer = setTimeout(() => {
+      this.cleanupTimer = undefined;
+      this.cleanup()
+        .catch((err: unknown) => this.logger.error("Group call cleanup retry failed", { err }))
+        .finally(() => this.scheduleCleanupRetry());
     }, GROUP_CALL_CLEANUP_RETRY_MS);
-    pending.timer.unref();
+    this.cleanupTimer.unref();
   }
 
   private async acquire(userId: string, callId: string, attemptId: string): Promise<boolean> {

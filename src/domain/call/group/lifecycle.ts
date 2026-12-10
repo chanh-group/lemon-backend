@@ -1,5 +1,6 @@
 import { BusinessError } from "../../../utils/errors/business.js";
 import { SystemError } from "../../../utils/errors/system.js";
+import type { NewCallCleanupJob } from "../schema.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
   CALL_DISCONNECT_GRACE_MS,
@@ -23,6 +24,37 @@ export const GROUP_BUSY_STATES: ReadonlySet<GroupMember["state"]> = new Set([
 
 export function groupBusyOwner(callId: string, attemptId: string): string {
   return `${callId}:${attemptId}`;
+}
+
+export function groupCleanupJobs(
+  before: Pick<GroupCallData, "call" | "participants">,
+  after: Pick<GroupCallData, "call" | "participants">,
+): NewCallCleanupJob[] {
+  const jobs: NewCallCleanupJob[] = [];
+  const closed = after.call.status === "COMPLETED";
+  for (const member of before.participants) {
+    if (!member.joinAttemptId || !GROUP_BUSY_STATES.has(member.state)) continue;
+    if (
+      after.participants.some(
+        (current) =>
+          current.userId === member.userId &&
+          current.joinAttemptId === member.joinAttemptId &&
+          GROUP_BUSY_STATES.has(current.state),
+      )
+    )
+      continue;
+    const target = {
+      callKind: "GROUP" as const,
+      callId: after.call.id,
+      userId: member.userId,
+      joinAttemptId: member.joinAttemptId,
+    };
+    jobs.push({ ...target, operation: "RELEASE_LOCK" });
+    if (!closed) jobs.push({ ...target, operation: "REMOVE_PARTICIPANT" });
+  }
+  if (closed && before.call.status !== "COMPLETED")
+    jobs.push({ callKind: "GROUP", callId: after.call.id, operation: "DELETE_ROOM" });
+  return jobs;
 }
 
 export function chooseGroupHost(participants: readonly GroupMember[]): string | null {

@@ -18,13 +18,23 @@ import { toCursorPage } from "../../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
   CALL_DISCONNECT_GRACE_MS,
+  CALL_CLEANUP_BATCH_SIZE,
+  CALL_CLEANUP_LEASE_MS,
   CALL_RING_LOCK_TTL_SECONDS,
   GROUP_CALL_MIN_MEMBERS,
   GROUP_CALL_LEASE_TTL_MS,
   GROUP_CALL_ORPHAN_GRACE_MS,
+  GROUP_CALL_CLEANUP_RETRY_MS,
 } from "../constants.js";
-import { calls, callParticipants, callHistoryHiddenForUsers, type Call } from "../schema.js";
-import { reduceGroupCall } from "./lifecycle.js";
+import {
+  calls,
+  callParticipants,
+  callHistoryHiddenForUsers,
+  callCleanupJobs,
+  type Call,
+  type CallCleanupJob,
+} from "../schema.js";
+import { groupCleanupJobs, reduceGroupCall } from "./lifecycle.js";
 import type {
   GroupCallData,
   GroupCallRepository,
@@ -256,6 +266,8 @@ async function applyLocked(
         endReason: draft.call.endReason,
       })
       .where(eq(calls.id, before.call.id));
+  const cleanup = groupCleanupJobs(before, draft);
+  if (cleanup.length) await tx.insert(callCleanupJobs).values(cleanup).onConflictDoNothing();
   await appendTimelineChanges(tx, before.call.conversationId, [
     { id: before.placeholderMessageId, kind: "updated" },
   ]);
@@ -479,6 +491,73 @@ export class GroupCallPgRepository implements GroupCallRepository {
             ),
           ),
         ),
+    );
+  }
+
+  async claimCleanupJobs(leaseToken: string, callId?: string): Promise<CallCleanupJob[]> {
+    return database(async () => {
+      const result = await this.db.execute<CallCleanupJob>(sql`
+        WITH candidates AS (
+          SELECT id FROM ${callCleanupJobs}
+          WHERE call_kind = 'GROUP'
+            AND (lease_expires_at IS NULL OR lease_expires_at <= statement_timestamp())
+            AND ${callId ? sql`call_id = ${callId}::uuid` : sql`next_attempt_at <= statement_timestamp()`}
+          ORDER BY next_attempt_at, id
+          FOR UPDATE SKIP LOCKED LIMIT ${CALL_CLEANUP_BATCH_SIZE}
+        )
+        UPDATE ${callCleanupJobs} AS job
+        SET lease_token = ${leaseToken}::uuid,
+            lease_expires_at = clock_timestamp() + ${CALL_CLEANUP_LEASE_MS} * interval '1 millisecond',
+            attempts = job.attempts + 1
+        FROM candidates WHERE job.id = candidates.id
+        RETURNING job.id, job.call_kind AS "callKind", job.call_id AS "callId",
+          job.user_id AS "userId", job.join_attempt_id AS "joinAttemptId", job.operation,
+          job.attempts, job.next_attempt_at AS "nextAttemptAt", job.lease_token AS "leaseToken",
+          job.lease_expires_at AS "leaseExpiresAt", job.created_at AS "createdAt"
+      `);
+      return result.rows;
+    });
+  }
+
+  async settleCleanupJobs(
+    leaseToken: string,
+    completed: string[],
+    failed: string[],
+  ): Promise<void> {
+    await database(() =>
+      Promise.all([
+        ...(completed.length
+          ? [
+              this.db
+                .delete(callCleanupJobs)
+                .where(
+                  and(
+                    eq(callCleanupJobs.callKind, "GROUP"),
+                    eq(callCleanupJobs.leaseToken, leaseToken),
+                    inArray(callCleanupJobs.id, completed),
+                  ),
+                ),
+            ]
+          : []),
+        ...(failed.length
+          ? [
+              this.db
+                .update(callCleanupJobs)
+                .set({
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                  nextAttemptAt: sql`clock_timestamp() + ${GROUP_CALL_CLEANUP_RETRY_MS} * interval '1 millisecond'`,
+                })
+                .where(
+                  and(
+                    eq(callCleanupJobs.callKind, "GROUP"),
+                    eq(callCleanupJobs.leaseToken, leaseToken),
+                    inArray(callCleanupJobs.id, failed),
+                  ),
+                ),
+            ]
+          : []),
+      ]),
     );
   }
 

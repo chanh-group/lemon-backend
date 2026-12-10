@@ -3,7 +3,14 @@ import { PgDialect, type PgTable } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 import type { DrizzleDb } from "../../../../../src/configs/database.js";
-import { CALL_DISCONNECT_GRACE_MS } from "../../../../../src/domain/call/constants.js";
+import {
+  CALL_DISCONNECT_GRACE_MS,
+  CALL_CLEANUP_BATCH_SIZE,
+  CALL_CLEANUP_LEASE_MS,
+  GROUP_CALL_CLEANUP_RETRY_MS,
+} from "../../../../../src/domain/call/constants.js";
+import { callCleanupJobs } from "../../../../../src/domain/call/schema.js";
+import { reduceGroupCall } from "../../../../../src/domain/call/group/lifecycle.js";
 import { GroupCallPgRepository } from "../../../../../src/domain/call/group/pg.js";
 import { SystemError } from "../../../../../src/utils/errors/system.js";
 import { BusinessError } from "../../../../../src/utils/errors/business.js";
@@ -42,25 +49,37 @@ function boundary(selectRows: unknown[][] = []) {
   });
   const returning = vi.fn().mockResolvedValue([callData().call]);
   const insertResult = { rowCount: 1, returning };
+  const insertValues = vi.fn((_values: unknown) => ({
+    ...insertResult,
+    onConflictDoNothing: vi.fn(() => insertResult),
+  }));
   const insert = vi.fn(() => ({
-    values: vi.fn(() => ({ ...insertResult, onConflictDoNothing: vi.fn(() => insertResult) })),
+    values: insertValues,
     select: vi.fn(() => ({ onConflictDoNothing: vi.fn(() => ({ rowCount: 1 })) })),
   }));
   const updateReturning = vi.fn().mockResolvedValue([]);
-  const updateSet = vi.fn(() => ({
+  const updateSet = vi.fn((_values: Record<string, unknown>) => ({
     where: vi.fn((condition: SQL) => {
       conditions.push(condition);
       return { rowCount: 1, returning: updateReturning };
     }),
   }));
   const update = vi.fn(() => ({ set: updateSet }));
-  const execute = vi.fn(async (_query: SQL) => ({ rows: [] }));
-  const tx = { select, insert, update, execute };
+  const execute = vi.fn(async (_query: SQL): Promise<{ rows: unknown[] }> => ({ rows: [] }));
+  const deleteRows = vi.fn(() => ({
+    where: vi.fn((condition: SQL) => {
+      conditions.push(condition);
+      return Promise.resolve({ rowCount: 1 });
+    }),
+  }));
+  const tx = { select, insert, update, execute, delete: deleteRows };
   const transaction = vi.fn(async (action: (value: typeof tx) => Promise<unknown>) => action(tx));
   return {
     db: { ...tx, transaction } as unknown as DrizzleDb,
     select,
     insert,
+    insertValues,
+    deleteRows,
     returning,
     execute,
     update,
@@ -305,6 +324,100 @@ describe("GroupCallPgRepository", () => {
     await expect(new GroupCallPgRepository(io.db).backfillReconnectDeadlines()).rejects.toEqual(
       new SystemError("database", "Group call database operation failed", { cause }),
     );
+  });
+
+  it.each(["leave", "end"] as const)(
+    "persists %s cleanup targets in the state transaction",
+    async (type) => {
+      const before = joinedData();
+      const now = new Date();
+      const command =
+        type === "leave"
+          ? ({ type, userId: ids.caller, attemptId: ids.attempt } as const)
+          : ({ type, userId: ids.caller, mode: "end" } as const);
+      const after = { ...before, ...reduceGroupCall(before, command, { now }) };
+      const io = boundary([
+        [{ conversationId: ids.conversation }],
+        [],
+        [],
+        [],
+        ...readRows(before),
+        ...readRows(after),
+      ]);
+      await new GroupCallPgRepository(io.db).mutate(ids.call, command, { now });
+      expect(io.transaction).toHaveBeenCalledOnce();
+      expect(io.insert).toHaveBeenCalledExactlyOnceWith(callCleanupJobs);
+      const targets = io.insertValues.mock.calls[0]![0];
+      expect(targets).toEqual(
+        expect.arrayContaining([
+          {
+            callKind: "GROUP",
+            callId: ids.call,
+            userId: ids.caller,
+            joinAttemptId: ids.attempt,
+            operation: "RELEASE_LOCK",
+          },
+        ]),
+      );
+      if (type === "leave") expect(targets).toHaveLength(2);
+      else {
+        expect(targets).toHaveLength(4);
+        expect(targets).toContainEqual({
+          callKind: "GROUP",
+          callId: ids.call,
+          operation: "DELETE_ROOM",
+        });
+      }
+    },
+  );
+
+  it("claims a bounded due batch with skip-locked leases using the database clock", async () => {
+    const io = boundary();
+    io.execute.mockResolvedValueOnce({ rows: [{ id: ids.message }] });
+    expect(await new GroupCallPgRepository(io.db).claimCleanupJobs(ids.attempt)).toEqual([
+      { id: ids.message },
+    ]);
+    const query = new PgDialect().sqlToQuery(io.execute.mock.calls[0]![0]);
+    expect(query.sql).toContain("call_kind = 'GROUP'");
+    expect(query.sql).toContain("next_attempt_at <=");
+    expect(query.sql).toContain("lease_expires_at IS NULL OR lease_expires_at <=");
+    expect(query.sql).toContain("FOR UPDATE SKIP LOCKED LIMIT");
+    expect(query.sql).toContain("RETURNING job.id");
+    expect(query.params).toEqual([CALL_CLEANUP_BATCH_SIZE, ids.attempt, CALL_CLEANUP_LEASE_MS]);
+  });
+
+  it("lets an explicit retry claim that call's queued jobs immediately while respecting active leases", async () => {
+    const io = boundary();
+    await new GroupCallPgRepository(io.db).claimCleanupJobs(ids.attempt, ids.call);
+    const query = new PgDialect().sqlToQuery(io.execute.mock.calls[0]![0]);
+    expect(query.sql).toContain("call_id =");
+    expect(query.sql).not.toContain("next_attempt_at <=");
+    expect(query.sql).toContain("lease_expires_at IS NULL OR lease_expires_at <=");
+    expect(query.params).toContain(ids.call);
+  });
+
+  it("acknowledges only jobs with the matching claim and persists failed jobs for retry", async () => {
+    const io = boundary();
+    await new GroupCallPgRepository(io.db).settleCleanupJobs(
+      ids.attempt,
+      [ids.message],
+      [ids.call],
+    );
+    expect(io.deleteRows).toHaveBeenCalledExactlyOnceWith(callCleanupJobs);
+    expect(io.update).toHaveBeenCalledExactlyOnceWith(callCleanupJobs);
+    for (const condition of io.conditions) {
+      const query = new PgDialect().sqlToQuery(condition);
+      expect(query.sql).toContain('"call_cleanup_jobs"."lease_token" =');
+      expect(query.params).toContain(ids.attempt);
+      expect(query.params).toContain("GROUP");
+    }
+    const values = io.updateSet.mock.calls[0]![0];
+    expect(values).toMatchObject({ leaseToken: null, leaseExpiresAt: null });
+    const update = new PgDialect().sqlToQuery(values.nextAttemptAt as SQL);
+    expect(update.params).toEqual([GROUP_CALL_CLEANUP_RETRY_MS]);
+    const calls = io.deleteRows.mock.calls.length + io.update.mock.calls.length;
+    await new GroupCallPgRepository(io.db).settleCleanupJobs(ids.attempt, [], []);
+    expect(io.deleteRows.mock.calls.length + io.update.mock.calls.length).toBe(calls);
   });
 
   it("selects orphan candidates only after the database lease and protection period expire", async () => {
