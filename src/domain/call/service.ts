@@ -1,3 +1,4 @@
+import { CALL_STATUS, CALL_END_REASON } from "./constants.js";
 import {
   Inject,
   Injectable,
@@ -83,10 +84,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
             call.callerId,
             call.calleeId,
           );
-          if (call.status === "COMPLETED" && call.endReason === "MAX_DURATION") {
+          if (
+            call.status === CALL_STATUS.COMPLETED &&
+            call.endReason === CALL_END_REASON.MAX_DURATION
+          ) {
             this.realtimeService.emitCallEnded(call.id, call.callerId, call.calleeId, {
               callId: call.id,
-              reason: "MAX_DURATION",
+              reason: CALL_END_REASON.MAX_DURATION,
               durationSecs: call.durationSecs ?? 0,
             });
             this.realtimeService.leaveCall([call.callerId, call.calleeId], call.id);
@@ -178,11 +182,11 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
     }
     if (
-      call.status === "COMPLETED" ||
-      call.status === "REJECTED" ||
-      call.status === "CANCELLED" ||
-      call.status === "MISSED" ||
-      call.status === "FAILED"
+      call.status === CALL_STATUS.COMPLETED ||
+      call.status === CALL_STATUS.REJECTED ||
+      call.status === CALL_STATUS.CANCELLED ||
+      call.status === CALL_STATUS.MISSED ||
+      call.status === CALL_STATUS.FAILED
     ) {
       throw new BusinessError("CALL_INVALID_STATE");
     }
@@ -248,7 +252,9 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       CALL_RING_LOCK_TTL_SECONDS,
     );
     if (!calleeLocked) {
-      await this.cache.releaseLock(callerLockKey, callId).catch(() => {});
+      await this.cache.releaseLock(callerLockKey, callId).catch((err: unknown) => {
+        this.logger.warn("Failed to release caller lock", { callId, err });
+      });
       throw new BusinessError("CALL_USER_BUSY");
     }
 
@@ -275,7 +281,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         callerId,
         calleeId,
         media: dto.media,
-        status: "RINGING",
+        status: CALL_STATUS.RINGING,
       });
     } catch (err) {
       await Promise.allSettled([
@@ -344,10 +350,14 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     }
 
     const answeredAt = new Date();
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "ACCEPTED",
-      answeredAt,
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.ACCEPTED,
+        answeredAt,
+      },
+    );
 
     if (!updated) {
       throw new BusinessError("CALL_INVALID_STATE");
@@ -408,11 +418,15 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
     }
 
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "REJECTED",
-      endedAt: new Date(),
-      endReason: reason ?? "REJECTED",
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.REJECTED,
+        endedAt: new Date(),
+        endReason: reason ?? CALL_END_REASON.REJECTED,
+      },
+    );
 
     if (!updated) {
       throw new BusinessError("CALL_INVALID_STATE");
@@ -453,11 +467,15 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
     }
 
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "CANCELLED",
-      endedAt: new Date(),
-      endReason: "CANCELLED",
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.CANCELLED,
+        endedAt: new Date(),
+        endReason: CALL_END_REASON.CANCELLED,
+      },
+    );
 
     if (!updated) {
       throw new BusinessError("CALL_INVALID_STATE");
@@ -500,19 +518,27 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     // A pre-answer hangup must not be recorded as a completed conversation.
     // Compare-and-set each phase separately so an accept racing this request
     // cannot be overwritten with a pre-answer outcome.
-    const earlyStatus = userId === call.callerId ? "CANCELLED" : "REJECTED";
+    const earlyStatus = userId === call.callerId ? CALL_STATUS.CANCELLED : CALL_STATUS.REJECTED;
     const endedAt = new Date();
-    const early = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: earlyStatus,
-      endedAt,
-      endReason: reason ?? (earlyStatus === "CANCELLED" ? "CANCELLED" : "USER_DECLINED"),
-    });
+    const early = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: earlyStatus,
+        endedAt,
+        endReason:
+          reason ??
+          (earlyStatus === CALL_STATUS.CANCELLED
+            ? CALL_END_REASON.CANCELLED
+            : CALL_END_REASON.USER_DECLINED),
+      },
+    );
     const updated =
       early ??
-      (await this.callRepo.updateStatus(callId, ["ACCEPTED"], {
-        status: "COMPLETED",
+      (await this.callRepo.updateStatus(callId, [CALL_STATUS.ACCEPTED], {
+        status: CALL_STATUS.COMPLETED,
         endedAt,
-        endReason: reason ?? "NORMAL",
+        endReason: reason ?? CALL_END_REASON.NORMAL,
       }));
 
     // Call is already in a terminal state — return snapshot without re-emitting events
@@ -532,7 +558,11 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       endedBy: userId,
       reason:
         reason ??
-        (early ? (earlyStatus === "CANCELLED" ? "CANCELLED" : "USER_DECLINED") : "NORMAL"),
+        (early
+          ? earlyStatus === CALL_STATUS.CANCELLED
+            ? CALL_STATUS.CANCELLED
+            : CALL_END_REASON.USER_DECLINED
+          : CALL_END_REASON.NORMAL),
       durationSecs: updated.durationSecs ?? 0,
     });
     this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
@@ -573,17 +603,21 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   async handleRingingTimeout(callId: string): Promise<void> {
     this.ringingTimers.delete(callId);
 
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "MISSED",
-      endedAt: new Date(),
-      endReason: "MISSED_TIMEOUT",
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.MISSED,
+        endedAt: new Date(),
+        endReason: CALL_END_REASON.MISSED_TIMEOUT,
+      },
+    );
 
     if (!updated) return;
 
     this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
       callId,
-      reason: "MISSED_TIMEOUT",
+      reason: CALL_END_REASON.MISSED_TIMEOUT,
       durationSecs: 0,
     });
 
@@ -591,7 +625,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       callId,
       callerId: updated.callerId,
       media: updated.media,
-      reason: "MISSED_TIMEOUT",
+      reason: CALL_END_REASON.MISSED_TIMEOUT,
     });
 
     await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId);
@@ -602,7 +636,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     if (!activeCall) return;
 
     // Keep ringing calls alive briefly on disconnect so users can recover from reloads.
-    if (activeCall.status === "RINGING") {
+    if (activeCall.status === CALL_STATUS.RINGING) {
       if (activeCall.calleeId === userId) {
         this.scheduleCalleeRingDisconnect(activeCall.id, userId);
       } else if (activeCall.callerId === userId) {
@@ -611,7 +645,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       return;
     }
 
-    if (activeCall.status !== "ACCEPTED") return;
+    if (activeCall.status !== CALL_STATUS.ACCEPTED) return;
 
     this.realtimeService.emitCallUserDisconnected(activeCall.id, {
       callId: activeCall.id,
@@ -624,7 +658,20 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     const timer = setTimeout(async () => {
       this.disconnectTimers.delete(timerKey);
-      await this.endCall(userId, activeCall.id, "DISCONNECTED_TIMEOUT").catch(() => {});
+      await this.endCall(userId, activeCall.id, CALL_END_REASON.DISCONNECTED_TIMEOUT).catch(
+        (err: unknown) => {
+          if (
+            err instanceof BusinessError &&
+            (err.code === "CALL_NOT_FOUND" || err.code === "CALL_INVALID_STATE")
+          ) {
+            this.logger.debug("Call already ended during disconnect cleanup", {
+              callId: activeCall.id,
+            });
+          } else {
+            this.logger.warn("Failed to end disconnected call", { callId: activeCall.id, err });
+          }
+        },
+      );
     }, CALL_DISCONNECT_GRACE_MS);
     timer.unref();
 
@@ -669,16 +716,20 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
   }
 
   private async handleCallerOfflineDuringRing(callId: string, callerId: string): Promise<void> {
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "CANCELLED",
-      endedAt: new Date(),
-      endReason: "CANCELLED",
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.CANCELLED,
+        endedAt: new Date(),
+        endReason: CALL_END_REASON.CANCELLED,
+      },
+    );
 
     if (!updated) {
       const call = await this.callRepo.findById(callId);
-      if (call?.status === "ACCEPTED") {
-        await this.endCall(callerId, callId, "DISCONNECTED_TIMEOUT");
+      if (call?.status === CALL_STATUS.ACCEPTED) {
+        await this.endCall(callerId, callId, CALL_END_REASON.DISCONNECTED_TIMEOUT);
       }
       return;
     }
@@ -695,11 +746,15 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
    * ringing, so the call becomes a missed call ended by DISCONNECTED_TIMEOUT.
    */
   private async handleCalleeOfflineDuringRing(callId: string): Promise<void> {
-    const updated = await this.callRepo.updateStatus(callId, ["INITIATED", "RINGING"], {
-      status: "MISSED",
-      endedAt: new Date(),
-      endReason: "DISCONNECTED_TIMEOUT",
-    });
+    const updated = await this.callRepo.updateStatus(
+      callId,
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING],
+      {
+        status: CALL_STATUS.MISSED,
+        endedAt: new Date(),
+        endReason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
+      },
+    );
 
     // Call was answered / rejected / cancelled during the grace period.
     if (!updated) return;
@@ -708,12 +763,12 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       callId,
       callerId: updated.callerId,
       media: updated.media,
-      reason: "DISCONNECTED_TIMEOUT",
+      reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
     });
 
     this.realtimeService.emitCallEnded(callId, updated.callerId, updated.calleeId, {
       callId,
-      reason: "DISCONNECTED_TIMEOUT",
+      reason: CALL_END_REASON.DISCONNECTED_TIMEOUT,
       durationSecs: 0,
     });
 
@@ -737,7 +792,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       this.disconnectTimers.delete(timerKey);
     }
 
-    if (activeCall.status === "RINGING") return;
+    if (activeCall.status === CALL_STATUS.RINGING) return;
 
     this.realtimeService.emitCallUserReconnected(activeCall.id, {
       callId: activeCall.id,
@@ -769,7 +824,11 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     if (!call && this.groupCalls) return this.groupCalls.hide(userId, callId, socketId);
     if (!call || (call.callerId !== userId && call.calleeId !== userId))
       throw new BusinessError("CALL_NOT_FOUND");
-    if (["INITIATED", "RINGING", "ACCEPTED"].includes(call.status))
+    if (
+      [CALL_STATUS.INITIATED, CALL_STATUS.RINGING, CALL_STATUS.ACCEPTED].some(
+        (status) => status === call.status,
+      )
+    )
       throw new BusinessError("CALL_INVALID_STATE");
     if (await this.callRepo.hideHistoryForUser(callId, userId)) {
       this.realtimeService.emitPrivateCallHistoryUpdated(userId, callId, socketId);

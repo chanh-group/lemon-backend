@@ -1,3 +1,4 @@
+import { TYPING_TTL_SECONDS } from "../../utils/cache/constants.js";
 // Shared handler body for `typing:start` / `typing:stop` — the two events are
 // identical apart from the direction of the Redis key write and the broadcast
 // payload flag. Extracted from ChatGateway — must never import
@@ -6,7 +7,7 @@ import { Logger } from "@nestjs/common";
 import type { Redis } from "ioredis";
 import type { Socket } from "socket.io";
 import { typingKey } from "../../utils/cache/keys.js";
-import { REALTIME_EVENTS, TYPING_KEY_VALUE, TYPING_TTL_SECS } from "./constants.js";
+import { REALTIME_EVENTS, TYPING_KEY_VALUE } from "./constants.js";
 import { convRoom } from "./rooms.js";
 
 const logger = new Logger("ChatGateway");
@@ -39,7 +40,7 @@ export async function handleTypingEvent(
   if (deps.redis) {
     const key = typingKey(data.conversationId, userId);
     const write = isTyping
-      ? deps.redis.set(key, TYPING_KEY_VALUE, "EX", TYPING_TTL_SECS)
+      ? deps.redis.set(key, TYPING_KEY_VALUE, "EX", TYPING_TTL_SECONDS)
       : deps.redis.del(key);
     write.catch((err: unknown) => {
       logger.warn(

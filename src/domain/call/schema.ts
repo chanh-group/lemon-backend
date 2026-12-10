@@ -1,3 +1,4 @@
+import { CALL_MEDIA, CALL_STATUS } from "./constants.js";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -17,18 +18,18 @@ import { uuidV7 } from "../../utils/database.js";
 import { conversations } from "../conversation/schema.js";
 import { users } from "../user/schema.js";
 
-export const callMediaEnum = pgEnum("call_media", ["VOICE", "VIDEO"]);
+export const callMediaEnum = pgEnum("call_media", [CALL_MEDIA.VOICE, CALL_MEDIA.VIDEO]);
 export const callKindEnum = pgEnum("call_kind", ["DIRECT", "GROUP"]);
 
 export const callStatusEnum = pgEnum("call_status", [
-  "INITIATED",
-  "RINGING",
-  "ACCEPTED",
-  "REJECTED",
-  "MISSED",
-  "CANCELLED",
-  "COMPLETED",
-  "FAILED",
+  CALL_STATUS.INITIATED,
+  CALL_STATUS.RINGING,
+  CALL_STATUS.ACCEPTED,
+  CALL_STATUS.REJECTED,
+  CALL_STATUS.MISSED,
+  CALL_STATUS.CANCELLED,
+  CALL_STATUS.COMPLETED,
+  CALL_STATUS.FAILED,
   "GROUP_INIT",
   "GROUP_ACTIVE",
 ]);
@@ -56,7 +57,7 @@ export const calls = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     calleeId: uuid("callee_id").references(() => users.id, { onDelete: "cascade" }),
     media: callMediaEnum("media").notNull(),
-    status: callStatusEnum("status").notNull().default("INITIATED"),
+    status: callStatusEnum("status").notNull().default(CALL_STATUS.INITIATED),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
     answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),

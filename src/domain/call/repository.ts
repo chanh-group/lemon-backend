@@ -1,3 +1,4 @@
+import { CALL_MEDIA } from "./constants.js";
 import type { CursorPage } from "../shared.js";
 import type { CallStatus, CallWithUsers } from "./types.js";
 
@@ -6,7 +7,7 @@ export interface CreateCallInput {
   conversationId: string;
   callerId: string;
   calleeId: string;
-  media: "VOICE" | "VIDEO";
+  media: typeof CALL_MEDIA.VOICE | typeof CALL_MEDIA.VIDEO;
   status?: CallStatus;
 }
 

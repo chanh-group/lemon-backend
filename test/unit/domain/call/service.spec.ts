@@ -1,3 +1,4 @@
+import { Logger } from "@nestjs/common";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { CallService } from "../../../../src/domain/call/service.js";
 import type { CallRepository } from "../../../../src/domain/call/repository.js";
@@ -980,5 +981,50 @@ describe("CallService", () => {
 
       await expect(service.onApplicationBootstrap()).resolves.not.toThrow();
     });
+  });
+  it("keeps the busy response when releasing the caller lock fails", async () => {
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const failure = new Error("Redis unavailable");
+    cacheTryAcquireLockMock.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    cacheReleaseLockMock.mockRejectedValueOnce(failure);
+    try {
+      await expect(
+        service.initiateCall(callerId, { conversationId: convId, media: "VIDEO" }),
+      ).rejects.toMatchObject({ code: "CALL_USER_BUSY" });
+      expect(warn).toHaveBeenCalledWith(
+        "Failed to release caller lock",
+        expect.objectContaining({ err: failure }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each([true, false])("observes disconnect cleanup failures, benign=%s", async (benign) => {
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => {});
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    findActiveCallForUserMock.mockResolvedValueOnce({ ...mockCall, status: "ACCEPTED" });
+    const failure = benign
+      ? new BusinessError("CALL_INVALID_STATE")
+      : new Error("database unavailable");
+    vi.spyOn(service, "endCall").mockRejectedValueOnce(failure);
+    try {
+      await service.handleUserDisconnect(callerId);
+      await vi.advanceTimersByTimeAsync(15_000);
+      if (benign) {
+        expect(debug).toHaveBeenCalledWith("Call already ended during disconnect cleanup", {
+          callId,
+        });
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        expect(warn).toHaveBeenCalledWith("Failed to end disconnected call", {
+          callId,
+          err: failure,
+        });
+      }
+    } finally {
+      debug.mockRestore();
+      warn.mockRestore();
+    }
   });
 });

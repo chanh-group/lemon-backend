@@ -10,6 +10,8 @@ import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { toCursorPage, type CursorPage } from "../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
+  CALL_STATUS,
+  CALL_END_REASON,
   CALL_RING_LOCK_TTL_SECONDS,
   DEFAULT_CALL_PAGE_SIZE,
   MAX_CALL_PAGE_SIZE,
@@ -22,11 +24,11 @@ const callerAlias = alias(users, "call_caller");
 const calleeAlias = alias(users, "call_callee");
 type DbTx = Parameters<Parameters<DrizzleDb["transaction"]>[0]>[0];
 const TERMINAL_STATUSES: ReadonlyArray<Call["status"]> = [
-  "REJECTED",
-  "MISSED",
-  "CANCELLED",
-  "COMPLETED",
-  "FAILED",
+  CALL_STATUS.REJECTED,
+  CALL_STATUS.MISSED,
+  CALL_STATUS.CANCELLED,
+  CALL_STATUS.COMPLETED,
+  CALL_STATUS.FAILED,
 ];
 
 function mapRow(row: {
@@ -153,7 +155,7 @@ export class CallPgRepository implements CallRepository {
         callerId: input.callerId,
         calleeId: input.calleeId,
         media: input.media,
-        status: input.status ?? "INITIATED",
+        status: input.status ?? CALL_STATUS.INITIATED,
       })
       .returning(callColumns);
 
@@ -200,8 +202,11 @@ export class CallPgRepository implements CallRepository {
     // One query per side so each uses its (caller_id|callee_id, status,
     // started_at) index instead of a BitmapOr over both.
     const activeCondition = or(
-      and(eq(calls.status, "ACCEPTED"), gt(acceptedAt, activeThreshold)),
-      and(inArray(calls.status, ["INITIATED", "RINGING"]), gte(calls.startedAt, ringThreshold)),
+      and(eq(calls.status, CALL_STATUS.ACCEPTED), gt(acceptedAt, activeThreshold)),
+      and(
+        inArray(calls.status, [CALL_STATUS.INITIATED, CALL_STATUS.RINGING]),
+        gte(calls.startedAt, ringThreshold),
+      ),
     );
     const selection = {
       call: callColumns,
@@ -415,14 +420,14 @@ export class CallPgRepository implements CallRepository {
       const staleRingingRows = await tx
         .update(calls)
         .set({
-          status: "MISSED",
+          status: CALL_STATUS.MISSED,
           endedAt: new Date(),
-          endReason: "MISSED_TIMEOUT",
+          endReason: CALL_END_REASON.MISSED_TIMEOUT,
         })
         .where(
           and(
             eq(calls.kind, "DIRECT"),
-            inArray(calls.status, ["INITIATED", "RINGING"]),
+            inArray(calls.status, [CALL_STATUS.INITIATED, CALL_STATUS.RINGING]),
             lt(calls.startedAt, thresholdDate),
           ),
         )
@@ -431,14 +436,14 @@ export class CallPgRepository implements CallRepository {
       const staleAcceptedRows = await tx
         .update(calls)
         .set({
-          status: "COMPLETED",
+          status: CALL_STATUS.COMPLETED,
           endedAt: sql`${acceptedAt} + (${CALL_ACTIVE_LOCK_TTL_SECONDS} * interval '1 second')`,
-          endReason: "MAX_DURATION",
+          endReason: CALL_END_REASON.MAX_DURATION,
         })
         .where(
           and(
             eq(calls.kind, "DIRECT"),
-            eq(calls.status, "ACCEPTED"),
+            eq(calls.status, CALL_STATUS.ACCEPTED),
             lte(acceptedAt, activeThreshold),
           ),
         )

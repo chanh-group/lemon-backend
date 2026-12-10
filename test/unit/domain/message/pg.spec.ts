@@ -922,7 +922,8 @@ describe("MessagePgRepository.resolveWriteMiss", () => {
     expect(lookup.sql).toContain('"messages"."conversation_id" =');
     expect(lookup.sql).toContain('"messages"."sender_id" =');
     expect(lookup.sql).not.toContain("deleted_at");
-    expect(lookup.params).toEqual([messageId, conversationId, senderId]);
+    expect(lookup.params).toEqual([messageId, conversationId, senderId, senderId]);
+    expect(lookup.sql).toContain("message_hidden_for_users");
   });
 
   it("returns null when no row matches the write scope", async () => {
@@ -934,7 +935,8 @@ describe("MessagePgRepository.resolveWriteMiss", () => {
 
     expect(result).toBeNull();
     const lookup = render(dbSelect.whereMock.mock.calls[0][0]);
-    expect(lookup.params).toEqual([messageId, conversationId, senderId]);
+    expect(lookup.params).toEqual([messageId, conversationId, senderId, senderId]);
+    expect(lookup.sql).toContain("message_hidden_for_users");
   });
 });
 
@@ -1500,7 +1502,9 @@ describe("MessagePgRepository.updateBody", () => {
     expect(updateMock).toHaveBeenCalledWith(messages);
     const scoped = render(updateWhereMock.mock.calls[0][0]);
     expect(scoped.sql).toContain('"messages"."deleted_at" is null');
-    expect(scoped.params).toEqual([messageId, senderId, "CALL"]);
+    expect(scoped.params).toEqual([messageId, senderId, "CALL", senderId, senderId]);
+    expect(scoped.sql).toContain("message_hidden_for_users");
+    expect(scoped.sql).toContain("history_boundary_created_at");
   });
 
   it("edits the body and refreshes the preview of the conversation's last message", async () => {
@@ -1566,7 +1570,9 @@ describe("MessagePgRepository.softDelete", () => {
     expect(updateMock).toHaveBeenCalledWith(messages);
     const scoped = render(updateWhereMock.mock.calls[0][0]);
     expect(scoped.sql).toContain('"messages"."deleted_at" is null');
-    expect(scoped.params).toEqual([messageId, senderId]);
+    expect(scoped.params).toEqual([messageId, senderId, senderId, senderId]);
+    expect(scoped.sql).toContain("message_hidden_for_users");
+    expect(scoped.sql).toContain("history_boundary_created_at");
   });
 
   it("revokes the message and marks the conversation preview as revoked", async () => {

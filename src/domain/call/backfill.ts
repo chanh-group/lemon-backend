@@ -1,10 +1,17 @@
+import { CALL_STATUS } from "./constants.js";
 import { and, asc, eq, gt, inArray, notExists } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { messages } from "../message/schema.js";
 import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { calls } from "./schema.js";
 
-const TERMINAL = ["REJECTED", "MISSED", "CANCELLED", "COMPLETED", "FAILED"] as const;
+const TERMINAL = [
+  CALL_STATUS.REJECTED,
+  CALL_STATUS.MISSED,
+  CALL_STATUS.CANCELLED,
+  CALL_STATUS.COMPLETED,
+  CALL_STATUS.FAILED,
+] as const;
 
 /** Populate historical call markers without changing conversation previews or unread state. */
 export async function backfillCallEvents(

@@ -1,6 +1,18 @@
+import { lockConversationForWrite, lockParticipantForWrite } from "./write-locks.pg.js";
+import {
+  queueCleanupCandidates as queueCleanupCandidatesInDb,
+  claimCleanupJobs as claimCleanupJobsInDb,
+  hasLiveObjectReference as hasLiveObjectReferenceInDb,
+  finishCleanupJob as finishCleanupJobInDb,
+  deferCleanupJob as deferCleanupJobInDb,
+  failCleanupJob as failCleanupJobInDb,
+  cleanupJobHealth as cleanupJobHealthInDb,
+  findSharedAttachmentReferences as findSharedAttachmentReferencesInDb,
+  replaceSharedAttachmentKey as replaceSharedAttachmentKeyInDb,
+} from "./cleanup.pg.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, asc, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { get_env } from "../../helpers/index.js";
@@ -20,11 +32,6 @@ import {
   MESSAGE_PREVIEW_LENGTH,
   MESSAGE_REVOKED_PREVIEW_TOKEN,
   MESSAGE_CLEANUP_SAFETY_SECS,
-  MESSAGE_CLEANUP_LEASE_SECS,
-  MESSAGE_CLEANUP_MAX_ATTEMPTS,
-  MESSAGE_CLEANUP_REFERENCE_DELAY_SECS,
-  MESSAGE_CLEANUP_RETRY_BASE_SECS,
-  MESSAGE_CLEANUP_RETRY_MAX_SECS,
   STORY_REACTION_PREVIEW_TOKEN,
 } from "./constants.js";
 import type {
@@ -61,6 +68,29 @@ import {
   readTimelineChangePage,
   snapshotSyncCursor,
 } from "./sync.pg.js";
+
+// The active membership is share-locked by the caller. Re-evaluate visibility in
+// the mutation statement after any conversation-lock wait, using DB precision.
+function messageVisibleForWrite(tx: DbTx, userId: string) {
+  return and(
+    messageNotHiddenForViewer(sql`${messages.id}`, userId),
+    exists(
+      tx
+        .select({ userId: conversationParticipants.userId })
+        .from(conversationParticipants)
+        .where(
+          and(
+            eq(conversationParticipants.conversationId, messages.conversationId),
+            eq(conversationParticipants.userId, userId),
+            isNull(conversationParticipants.leftAt),
+            messageVisibleToParticipant(
+              eq(messages.conversationId, conversationParticipants.conversationId),
+            ),
+          ),
+        ),
+    ),
+  );
+}
 
 const MAX_TIMELINE_TRANSACTION_ATTEMPTS = 3;
 
@@ -256,24 +286,20 @@ export class MessagePgRepository implements MessageRepository {
   }): Promise<CreatedMessageResult> {
     try {
       return await this.db.transaction(async (tx) => {
-        const [conversation] = await tx
-          .select({ kind: conversations.kind })
-          .from(conversations)
-          .where(eq(conversations.id, messageData.conversationId))
-          .for("update")
-          .limit(1);
+        const conversation = await lockConversationForWrite(
+          tx,
+          messageData.conversationId,
+          { kind: conversations.kind },
+          { mode: "update", activeOnly: false },
+        );
         if (!conversation) throw new BusinessError("CONVERSATION_NOT_FOUND");
-        const [participant] = await tx
-          .select({ leftAt: conversationParticipants.leftAt })
-          .from(conversationParticipants)
-          .where(
-            and(
-              eq(conversationParticipants.conversationId, messageData.conversationId),
-              eq(conversationParticipants.userId, messageData.senderId),
-            ),
-          )
-          .for("share")
-          .limit(1);
+        const participant = await lockParticipantForWrite(
+          tx,
+          messageData.conversationId,
+          messageData.senderId,
+          { leftAt: conversationParticipants.leftAt },
+          { activeOnly: false },
+        );
         if (!participant || participant.leftAt) throw new BusinessError("NOT_PARTICIPANT");
         if (messageData.requiredFriendship) {
           const [userLow, userHigh] = [
@@ -910,32 +936,27 @@ export class MessagePgRepository implements MessageRepository {
       const message = live ?? tombstone;
       if (!message) throw new BusinessError("MESSAGE_NOT_FOUND");
 
-      const [conversation] = await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(and(eq(conversations.id, message.conversationId), isNull(conversations.deletedAt)))
-        .for("update")
-        .limit(1);
+      const conversation = await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update", activeOnly: true },
+      );
       if (!conversation) throw new BusinessError("MESSAGE_NOT_FOUND");
-      const [participant] = await tx
-        .select({
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        userId,
+        {
           historyBoundaryMessageId: conversationParticipants.historyBoundaryMessageId,
           historyBoundaryCreatedAt: sql<
             string | null
           >`${conversationParticipants.historyBoundaryCreatedAt}::text`,
           historyBoundaryWasEmpty: conversationParticipants.historyBoundaryWasEmpty,
           joinedAt: sql<string>`${conversationParticipants.joinedAt}::text`,
-        })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, userId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+        },
+        { activeOnly: true },
+      );
       if (!participant) throw new BusinessError("MESSAGE_NOT_FOUND");
 
       // A revoke may replace the live row with a tombstone while this transaction
@@ -1205,6 +1226,7 @@ export class MessagePgRepository implements MessageRepository {
           eq(messages.id, messageId),
           eq(messages.conversationId, conversationId),
           eq(messages.senderId, userId),
+          messageNotHiddenForViewer(sql`${messages.id}`, userId),
         ),
       )
       .limit(1);
@@ -1219,24 +1241,19 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messages.id, messageId))
         .limit(1);
       if (!message) return null;
-      await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(eq(conversations.id, message.conversationId))
-        .for("update")
-        .limit(1);
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update" },
+      );
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [updated] = await tx
@@ -1251,6 +1268,7 @@ export class MessagePgRepository implements MessageRepository {
             eq(messages.senderId, senderId),
             ne(messages.kind, "CALL"),
             isNull(messages.deletedAt),
+            messageVisibleForWrite(tx, senderId),
           ),
         )
         .returning(messageColumns);
@@ -1297,24 +1315,19 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messages.id, messageId))
         .limit(1);
       if (!message) return null;
-      await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(eq(conversations.id, message.conversationId))
-        .for("update")
-        .limit(1);
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, message.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      await lockConversationForWrite(
+        tx,
+        message.conversationId,
+        { id: conversations.id },
+        { mode: "update" },
+      );
+      const participant = await lockParticipantForWrite(
+        tx,
+        message.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [deleted] = await tx
@@ -1327,6 +1340,7 @@ export class MessagePgRepository implements MessageRepository {
             eq(messages.id, messageId),
             eq(messages.senderId, senderId),
             isNull(messages.deletedAt),
+            messageVisibleForWrite(tx, senderId),
           ),
         )
         .returning(messageColumns);
@@ -1351,101 +1365,31 @@ export class MessagePgRepository implements MessageRepository {
   }
 
   async queueCleanupCandidates(bucket: string, objectKeys: string[]): Promise<void> {
-    if (objectKeys.length === 0) return;
-    const graceSecs =
-      Number(get_env("S3_PRESIGN_TTL_SECS", String(S3_PRESIGN_TTL_SECS))) +
-      MESSAGE_CLEANUP_SAFETY_SECS;
-    const notBefore = new Date(Date.now() + graceSecs * 1000);
-    await this.db
-      .insert(messageCleanupJobs)
-      .values([...new Set(objectKeys)].map((objectKey) => ({ bucket, objectKey, notBefore })))
-      .onConflictDoNothing();
+    return queueCleanupCandidatesInDb(this.db, bucket, objectKeys);
   }
 
   async claimCleanupJobs(limit: number): Promise<MessageCleanupJob[]> {
-    const result = await this.db.execute<MessageCleanupJob>(sql`
-      WITH candidates AS (
-        SELECT id FROM message_cleanup_jobs
-        WHERE ((status IN ('PENDING', 'FAILED') AND not_before <= now())
-          OR (status = 'PROCESSING' AND lease_until < now()))
-          AND attempts < ${MESSAGE_CLEANUP_MAX_ATTEMPTS}
-        ORDER BY not_before, id FOR UPDATE SKIP LOCKED LIMIT ${limit}
-      )
-      UPDATE message_cleanup_jobs job
-      SET status = 'PROCESSING', attempts = attempts + 1,
-          lease_until = now() + ${MESSAGE_CLEANUP_LEASE_SECS} * interval '1 second',
-          updated_at = now()
-      FROM candidates WHERE job.id = candidates.id
-      RETURNING job.id, job.bucket, job.object_key AS "objectKey", job.status,
-        job.attempts, job.not_before AS "notBefore", job.lease_until AS "leaseUntil",
-        job.last_error AS "lastError", job.created_at AS "createdAt", job.updated_at AS "updatedAt"
-    `);
-    return result.rows;
+    return claimCleanupJobsInDb(this.db, limit);
   }
 
   async hasLiveObjectReference(bucket: string, objectKey: string): Promise<boolean> {
-    const [row] = await this.db
-      .select({ id: messageAttachments.id })
-      .from(messageAttachments)
-      .innerJoin(messages, eq(messages.id, messageAttachments.messageId))
-      .where(
-        and(
-          eq(messageAttachments.bucket, bucket),
-          eq(messageAttachments.objectKey, objectKey),
-          isNull(messages.deletedAt),
-        ),
-      )
-      .limit(1);
-    return Boolean(row);
+    return hasLiveObjectReferenceInDb(this.db, bucket, objectKey);
   }
 
   async finishCleanupJob(id: string): Promise<void> {
-    await this.db
-      .update(messageCleanupJobs)
-      .set({ status: "COMPLETE", leaseUntil: null, lastError: null, updatedAt: sql`now()` })
-      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+    return finishCleanupJobInDb(this.db, id);
   }
 
   async deferCleanupJob(id: string): Promise<void> {
-    await this.db
-      .update(messageCleanupJobs)
-      .set({
-        status: "PENDING",
-        attempts: 0,
-        leaseUntil: null,
-        notBefore: sql`now() + ${MESSAGE_CLEANUP_REFERENCE_DELAY_SECS} * interval '1 second'`,
-        lastError: "OBJECT_STILL_REFERENCED",
-        updatedAt: sql`now()`,
-      })
-      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+    return deferCleanupJobInDb(this.db, id);
   }
 
   async failCleanupJob(id: string, reason: string): Promise<void> {
-    await this.db
-      .update(messageCleanupJobs)
-      .set({
-        status: "FAILED",
-        leaseUntil: null,
-        notBefore: sql`now() + LEAST(${MESSAGE_CLEANUP_RETRY_MAX_SECS}, ${MESSAGE_CLEANUP_RETRY_BASE_SECS} * power(2, LEAST(${messageCleanupJobs.attempts}, 6))) * interval '1 second'`,
-        lastError: reason.slice(0, 100),
-        updatedAt: sql`now()`,
-      })
-      .where(and(eq(messageCleanupJobs.id, id), eq(messageCleanupJobs.status, "PROCESSING")));
+    return failCleanupJobInDb(this.db, id, reason);
   }
 
   async cleanupJobHealth(): Promise<{ pending: number; failed: number; exhausted: number }> {
-    const result = await this.db.execute<{
-      pending: number;
-      failed: number;
-      exhausted: number;
-    }>(sql`
-      SELECT
-        count(*) FILTER (WHERE status IN ('PENDING', 'PROCESSING'))::int AS pending,
-        count(*) FILTER (WHERE status = 'FAILED')::int AS failed,
-        count(*) FILTER (WHERE status <> 'COMPLETE' AND attempts >= ${MESSAGE_CLEANUP_MAX_ATTEMPTS})::int AS exhausted
-      FROM message_cleanup_jobs
-    `);
-    return result.rows[0] ?? { pending: 0, failed: 0, exhausted: 0 };
+    return cleanupJobHealthInDb(this.db);
   }
 
   async findSharedAttachmentReferences(limit: number): Promise<
@@ -1459,32 +1403,7 @@ export class MessagePgRepository implements MessageRepository {
       sizeBytes: number;
     }>
   > {
-    const result = await this.db.execute<{
-      id: string;
-      bucket: string;
-      objectKey: string;
-      messageId: string;
-      conversationId: string;
-      senderId: string;
-      sizeBytes: string;
-    }>(sql`
-      SELECT candidate.id, candidate.bucket, candidate."objectKey", candidate."messageId",
-        candidate."conversationId", candidate."senderId", candidate."sizeBytes" FROM (
-        SELECT a2.bucket, a2.object_key FROM message_attachments a2
-        JOIN messages m2 ON m2.id = a2.message_id AND m2.deleted_at IS NULL
-        GROUP BY a2.bucket, a2.object_key HAVING count(*) > 1
-        ORDER BY a2.bucket, a2.object_key LIMIT ${limit}
-      ) dup CROSS JOIN LATERAL (
-        SELECT a.id, a.bucket, a.object_key AS "objectKey", a.message_id AS "messageId",
-          m.conversation_id AS "conversationId", m.sender_id AS "senderId",
-          a.size_bytes::text AS "sizeBytes"
-        FROM message_attachments a JOIN messages m ON m.id = a.message_id
-        WHERE a.bucket = dup.bucket AND a.object_key = dup.object_key AND m.deleted_at IS NULL
-        ORDER BY a.id DESC LIMIT 1
-      ) candidate
-      ORDER BY candidate.bucket, candidate."objectKey"
-    `);
-    return result.rows.map((row) => ({ ...row, sizeBytes: Number(row.sizeBytes) }));
+    return findSharedAttachmentReferencesInDb(this.db, limit);
   }
 
   async replaceSharedAttachmentKey(
@@ -1493,38 +1412,7 @@ export class MessagePgRepository implements MessageRepository {
     sourceKey: string,
     destinationKey: string,
   ): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
-      const [candidate] = await tx
-        .select({ status: messageCleanupJobs.status, purpose: messageCleanupJobs.purpose })
-        .from(messageCleanupJobs)
-        .where(
-          and(
-            eq(messageCleanupJobs.bucket, bucket),
-            eq(messageCleanupJobs.objectKey, destinationKey),
-          ),
-        )
-        .for("update")
-        .limit(1);
-      if (!candidate || candidate.status === "PROCESSING" || candidate.purpose !== "ORPHAN")
-        throw new BusinessError("CONFLICT");
-      const updated = await tx.execute<{ id: string }>(sql`
-        UPDATE message_attachments a SET object_key = ${destinationKey}
-        WHERE a.id = ${id}::uuid AND a.bucket = ${bucket} AND a.object_key = ${sourceKey}
-          AND EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.deleted_at IS NULL)
-        RETURNING a.id
-      `);
-      if (updated.rows.length === 0) return false;
-      await tx
-        .update(messageCleanupJobs)
-        .set({ status: "COMPLETE", leaseUntil: null, updatedAt: sql`now()` })
-        .where(
-          and(
-            eq(messageCleanupJobs.bucket, bucket),
-            eq(messageCleanupJobs.objectKey, destinationKey),
-          ),
-        );
-      return true;
-    });
+    return replaceSharedAttachmentKeyInDb(this.db, id, bucket, sourceKey, destinationKey);
   }
 
   async backfillLegacyRevocations(limit: number): Promise<number> {
@@ -1628,25 +1516,20 @@ export class MessagePgRepository implements MessageRepository {
         return prior ? revokedMessage(prior) : null;
       }
 
-      const [conversation] = await tx
-        .select({ id: conversations.id })
-        .from(conversations)
-        .where(and(eq(conversations.id, initial.conversationId), isNull(conversations.deletedAt)))
-        .for("update")
-        .limit(1);
+      const conversation = await lockConversationForWrite(
+        tx,
+        initial.conversationId,
+        { id: conversations.id },
+        { mode: "update", activeOnly: true },
+      );
       if (!conversation) return null;
-      const [participant] = await tx
-        .select({ userId: conversationParticipants.userId })
-        .from(conversationParticipants)
-        .where(
-          and(
-            eq(conversationParticipants.conversationId, initial.conversationId),
-            eq(conversationParticipants.userId, senderId),
-            isNull(conversationParticipants.leftAt),
-          ),
-        )
-        .for("share")
-        .limit(1);
+      const participant = await lockParticipantForWrite(
+        tx,
+        initial.conversationId,
+        senderId,
+        { userId: conversationParticipants.userId },
+        { activeOnly: true },
+      );
       if (!participant) return null;
 
       const [message] = await tx
@@ -1691,6 +1574,7 @@ export class MessagePgRepository implements MessageRepository {
         .where(
           and(
             eq(messages.id, messageId),
+            messageNotHiddenForViewer(sql`${messages.id}`, senderId),
             messageVisibleToParticipant(
               eq(messages.conversationId, conversationParticipants.conversationId),
             ),
@@ -1824,12 +1708,12 @@ export class MessagePgRepository implements MessageRepository {
 
     // Match hide/revoke and group membership lock order. Check visibility in a
     // later statement so it sees any hide that committed while waiting here.
-    const [conversation] = await tx
-      .select({ kind: conversations.kind })
-      .from(conversations)
-      .where(and(eq(conversations.id, conversationId), isNull(conversations.deletedAt)))
-      .for("share")
-      .limit(1);
+    const conversation = await lockConversationForWrite(
+      tx,
+      conversationId,
+      { kind: conversations.kind },
+      { mode: "share", activeOnly: true },
+    );
     if (!conversation) throw new BusinessError("NOT_PARTICIPANT");
 
     const ownActiveMembership = and(
@@ -1837,12 +1721,9 @@ export class MessagePgRepository implements MessageRepository {
       eq(conversationParticipants.userId, userId),
       isNull(conversationParticipants.leftAt),
     );
-    const [participant] = await tx
-      .select({ userId: conversationParticipants.userId })
-      .from(conversationParticipants)
-      .where(ownActiveMembership)
-      .for("share")
-      .limit(1);
+    const participant = await lockParticipantForWrite(tx, conversationId, userId, {
+      userId: conversationParticipants.userId,
+    });
     if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
     const directPartnerId =

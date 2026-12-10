@@ -80,7 +80,7 @@ export class MailService implements OnModuleDestroy {
       html,
     };
 
-    void this.queue.add(() => this.deliverOnce(job, 0));
+    this.enqueue(job, 0);
   }
 
   async sendRaw(job: MailJob): Promise<void> {
@@ -91,7 +91,19 @@ export class MailService implements OnModuleDestroy {
       return;
     }
 
-    void this.queue.add(() => this.deliverOnce(job, 0));
+    this.enqueue(job, 0);
+  }
+
+  private enqueue(job: MailJob, attempt: number): void {
+    void this.queue
+      .add(() => this.deliverOnce(job, attempt))
+      .catch(() => {
+        // Queue/task failures may contain recipient or mail content. Log metadata only.
+        this.logger.warn("Mail queue task failed", {
+          action: "mail.queue_task_failed",
+          attempt: attempt + 1,
+        });
+      });
   }
 
   getQueueSize(): number {
@@ -161,7 +173,7 @@ export class MailService implements OnModuleDestroy {
 
     const delay = MAIL_RETRY_BACKOFFS_MS[attemptsMade - 1] ?? MAIL_RETRY_BACKOFFS_MS.at(-1)!;
     setTimeout(() => {
-      void this.queue.add(() => this.deliverOnce(job, attemptsMade));
+      this.enqueue(job, attemptsMade);
     }, delay);
   }
 }

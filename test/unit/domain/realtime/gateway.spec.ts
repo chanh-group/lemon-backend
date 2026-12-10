@@ -1,10 +1,11 @@
+import { Logger } from "@nestjs/common";
+import { TYPING_TTL_SECONDS } from "../../../../src/utils/cache/constants.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ChatGateway } from "../../../../src/domain/realtime/gateway.js";
 import {
   CALL_DISCONNECT_HANDLER,
   GROUP_CALL_SOCKET_HANDLER,
   REDIS_DISCONNECT_GRACE_MS,
-  TYPING_TTL_SECS,
 } from "../../../../src/domain/realtime/constants.js";
 import type { JwtConfig } from "../../../../src/domain/auth/jwt.js";
 import type { Redis } from "ioredis";
@@ -1123,7 +1124,7 @@ describe("ChatGateway", () => {
         `typing:${mockConvId}:${mockUserId}`,
         "1",
         "EX",
-        TYPING_TTL_SECS,
+        TYPING_TTL_SECONDS,
       );
       expect(roomEmitMock).toHaveBeenCalledWith("typing", {
         conversationId: mockConvId,
@@ -1274,4 +1275,40 @@ describe("ChatGateway", () => {
       }
     });
   });
+  it.each(["reconnect", "disconnect"])(
+    "observes a rejected %s call callback without rejecting the socket lifecycle",
+    async (action) => {
+      verifyAccessTokenMock.mockResolvedValue({
+        sub: mockUserId,
+        sid: mockConvId,
+        authVersion: 0,
+        exp: Math.floor(Date.now() / 1000) + 900,
+      });
+      const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => {});
+      const failure = new Error("call callback failed");
+      moduleGetMock.mockReturnValue({
+        handleUserReconnect:
+          action === "reconnect"
+            ? vi.fn().mockRejectedValue(failure)
+            : vi.fn().mockResolvedValue(undefined),
+        handleUserDisconnect:
+          action === "disconnect"
+            ? vi.fn().mockRejectedValue(failure)
+            : vi.fn().mockResolvedValue(undefined),
+      });
+      const { client } = createMockSocket({ auth: { token: "valid-jwt" } });
+      try {
+        await gateway.handleConnection(client);
+        if (action === "disconnect") await gateway.handleDisconnect(client);
+        await Promise.resolve();
+        expect(debug).toHaveBeenCalledWith(`Call ${action} callback failed`, {
+          userId: mockUserId,
+          err: failure,
+        });
+      } finally {
+        gateway.onApplicationShutdown();
+        debug.mockRestore();
+      }
+    },
+  );
 });

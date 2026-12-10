@@ -188,7 +188,7 @@ export class ChatGateway
     const currentConns = await this.presence.registerConnection(userId);
     this.resolveCallHandler()
       ?.handleUserReconnect(userId)
-      .catch(() => {});
+      .catch((err: unknown) => logger.debug("Call reconnect callback failed", { userId, err }));
 
     await this.groupCalls.handleSocketConnected(client);
 
@@ -210,7 +210,7 @@ export class ChatGateway
     if (currentConns <= 0) {
       this.resolveCallHandler()
         ?.handleUserDisconnect(userId)
-        .catch(() => {});
+        .catch((err: unknown) => logger.debug("Call disconnect callback failed", { userId, err }));
     }
 
     // Group calls follow their controlling socket, even while other chat tabs remain online.
