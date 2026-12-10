@@ -198,35 +198,49 @@ export class AuthService {
       this.jwt.signRefreshToken(user.id, jti, user.authVersion, sid),
     ]);
     try {
-      await this.sessions.create(
+      const created = await this.sessions.create(
         user.id,
         sid,
         new Date(Date.now() + REFRESH_TOKEN_EXPIRATION * 1000),
+        user.authVersion,
       );
+      if (!created) throw new BusinessError("INVALID_SESSION");
     } catch (err) {
+      if (err instanceof BusinessError) throw err;
       throw new SystemError("database", "Session creation failed", { cause: err });
     }
 
     try {
       await this.cacheStore.createRefreshSession({
-        key: `${REFRESH_TOKEN_KEY_PREFIX}${jti}`,
-        sessionKey: `${SESSION_KEY_PREFIX}${user.id}`,
+        key: `${REFRESH_TOKEN_KEY_PREFIX}${user.id}:${user.authVersion}:${jti}`,
+        sessionKey: `${SESSION_KEY_PREFIX}${user.id}:${user.authVersion}`,
         subject: user.id,
-        jti,
+        jti: `${user.id}:${user.authVersion}:${jti}`,
         ttlSecs: REFRESH_TOKEN_EXPIRATION,
         maxSessions: MAX_SESSIONS_PER_USER,
       });
     } catch (err: unknown) {
-      try {
-        await this.sessions.revoke(user.id, sid);
-      } catch (cleanupErr) {
-        this.logger.error("Failed to clean up unissued session", { err: cleanupErr });
-      }
+      await this.cleanupUnissued(user.id, sid, user.authVersion, jti);
       this.logger.error("Failed to store refresh session in Redis", {
         action: "auth.login_session_error",
         err: String(err),
       });
       throw new SystemError("unavailable", "cache CREATE_SESSION failed", { cause: err });
+    }
+
+    try {
+      const loginState = await this.sessions.findAuthState(user.id, sid);
+      if (
+        !loginState?.isActive ||
+        !loginState.sessionActive ||
+        loginState.authVersion !== user.authVersion
+      ) {
+        throw new BusinessError("INVALID_SESSION");
+      }
+    } catch (err) {
+      await this.cleanupUnissued(user.id, sid, user.authVersion, jti);
+      if (err instanceof BusinessError) throw err;
+      throw new SystemError("database", "Session verification failed", { cause: err });
     }
 
     this.logger.log("User successfully logged in", {
@@ -265,6 +279,8 @@ export class AuthService {
     const userId = payload.sub;
     const oldJti = payload.jti;
     const newJti = uuidv7();
+    const scopedOldJti = `${userId}:${payload.authVersion}:${oldJti}`;
+    const scopedNewJti = `${userId}:${payload.authVersion}:${newJti}`;
 
     const [newAccessToken, newRefreshToken] = await Promise.all([
       this.jwt.signAccessToken(userId, payload.authVersion, payload.sid),
@@ -273,12 +289,12 @@ export class AuthService {
 
     try {
       const outcome = await this.cacheStore.rotateRefreshToken({
-        oldKey: `${REFRESH_TOKEN_KEY_PREFIX}${oldJti}`,
-        newKey: `${REFRESH_TOKEN_KEY_PREFIX}${newJti}`,
-        sessionKey: `${SESSION_KEY_PREFIX}${userId}`,
+        oldKey: `${REFRESH_TOKEN_KEY_PREFIX}${scopedOldJti}`,
+        newKey: `${REFRESH_TOKEN_KEY_PREFIX}${scopedNewJti}`,
+        sessionKey: `${SESSION_KEY_PREFIX}${userId}:${payload.authVersion}`,
         subject: userId,
-        oldJti,
-        newJti,
+        oldJti: scopedOldJti,
+        newJti: scopedNewJti,
         ttlSecs: REFRESH_TOKEN_EXPIRATION,
       });
 
@@ -288,7 +304,7 @@ export class AuthService {
           userId,
           oldJti,
         });
-        await this.revokeFamily(userId);
+        await this.revokeFamily(userId, payload.authVersion);
         throw new BusinessError("INVALID_SESSION");
       }
     } catch (err: unknown) {
@@ -310,10 +326,23 @@ export class AuthService {
         new Date(Date.now() + REFRESH_TOKEN_EXPIRATION * 1000),
       );
     } catch (err) {
+      await this.cleanupUnissued(userId, payload.sid, payload.authVersion, newJti);
       throw new SystemError("database", "Session extension failed", { cause: err });
     }
-    if (!extended) {
-      throw new BusinessError("INVALID_SESSION");
+    try {
+      if (!extended) throw new BusinessError("INVALID_SESSION");
+      const finalState = await this.sessions.findAuthState(userId, payload.sid);
+      if (
+        !finalState?.isActive ||
+        !finalState.sessionActive ||
+        finalState.authVersion !== payload.authVersion
+      ) {
+        throw new BusinessError("INVALID_SESSION");
+      }
+    } catch (err) {
+      await this.cleanupUnissued(userId, payload.sid, payload.authVersion, newJti);
+      if (err instanceof BusinessError) throw err;
+      throw new SystemError("database", "Session verification failed", { cause: err });
     }
     this.logger.log("Refresh token rotated successfully", { action: "auth.refreshed", userId });
     return { accessToken: newAccessToken, refreshToken: newRefreshToken };
@@ -338,9 +367,9 @@ export class AuthService {
     }
     try {
       await this.cacheStore.revokeRefreshSession({
-        key: `${REFRESH_TOKEN_KEY_PREFIX}${payload.jti}`,
-        sessionKey: `${SESSION_KEY_PREFIX}${payload.sub}`,
-        jti: payload.jti,
+        key: `${REFRESH_TOKEN_KEY_PREFIX}${payload.sub}:${payload.authVersion}:${payload.jti}`,
+        sessionKey: `${SESSION_KEY_PREFIX}${payload.sub}:${payload.authVersion}`,
+        jti: `${payload.sub}:${payload.authVersion}:${payload.jti}`,
         ttlSecs: REFRESH_TOKEN_EXPIRATION,
       });
 
@@ -426,10 +455,11 @@ export class AuthService {
       });
       throw new SystemError("unavailable", "cache CHECK_OTP failed", { cause: err });
     });
-    if (!(await this.userRepo.updatePasswordHash(user.id, newHash))) {
+    const oldVersion = await this.userRepo.updatePasswordHash(user.id, newHash);
+    if (oldVersion === null) {
       throw new BusinessError("USER_NOT_FOUND");
     }
-    await this.revokeCachedFamily(user.id);
+    await this.revokeVersionFamily(user.id, oldVersion);
 
     this.logger.log("Password reset successfully", {
       action: "auth.password_reset",
@@ -453,9 +483,9 @@ export class AuthService {
     }
 
     const newHash = await this.hashPassword(input.newPassword);
-    const updated = await this.userRepo.updatePasswordHash(userId, newHash, user.passwordHash);
-    if (!updated) throw new BusinessError("INVALID_OLD_PASSWORD");
-    await this.revokeCachedFamily(userId);
+    const oldVersion = await this.userRepo.updatePasswordHash(userId, newHash, user.passwordHash);
+    if (oldVersion === null) throw new BusinessError("INVALID_OLD_PASSWORD");
+    await this.revokeVersionFamily(userId, oldVersion);
 
     this.logger.log("Password changed successfully and sessions revoked", {
       action: "auth.password_changed",
@@ -463,22 +493,32 @@ export class AuthService {
     });
   }
 
-  async revokeFamily(userId: string, extraKeys: string[] = []): Promise<void> {
-    try {
-      await this.sessions.revokeAll(userId);
-    } catch (err) {
-      throw new SystemError("database", "Session family revocation failed", { cause: err });
+  private async cleanupUnissued(
+    userId: string,
+    sid: string,
+    version: number,
+    jti: string,
+  ): Promise<void> {
+    const scopedJti = `${userId}:${version}:${jti}`;
+    const results = await Promise.allSettled([
+      this.sessions.revoke(userId, sid),
+      this.cacheStore.revokeRefreshSession({
+        key: `${REFRESH_TOKEN_KEY_PREFIX}${scopedJti}`,
+        sessionKey: `${SESSION_KEY_PREFIX}${userId}:${version}`,
+        jti: scopedJti,
+        ttlSecs: REFRESH_TOKEN_EXPIRATION,
+      }),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected")
+        this.logger.error("Failed to clean up unissued session", { err: result.reason });
     }
-    await this.revokeCachedFamily(userId, extraKeys);
   }
 
-  private async revokeCachedFamily(userId: string, extraKeys: string[] = []): Promise<void> {
+  private async revokeVersionFamily(userId: string, version: number): Promise<void> {
     try {
-      const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
-      await this.cacheStore.revokeRefreshFamily(sessionKey, [
-        `${USER_CACHE_KEY_PREFIX}${userId}`,
-        ...extraKeys,
-      ]);
+      const sessionKey = `${SESSION_KEY_PREFIX}${userId}:${version}`;
+      await this.cacheStore.revokeRefreshFamily(sessionKey, [`${USER_CACHE_KEY_PREFIX}${userId}`]);
     } catch (err: unknown) {
       this.logger.error("Failed to revoke session family in Redis", {
         action: "auth.revoke_family_error",
@@ -487,6 +527,15 @@ export class AuthService {
       });
       throw new SystemError("unavailable", "cache DELETE_MANY failed", { cause: err });
     }
+  }
+
+  async revokeFamily(userId: string, authVersion: number): Promise<void> {
+    try {
+      await this.sessions.revokeVersion(userId, authVersion);
+    } catch (err) {
+      throw new SystemError("database", "Session family revocation failed", { cause: err });
+    }
+    await this.revokeVersionFamily(userId, authVersion);
   }
 
   async hashPassword(password: string): Promise<string> {

@@ -83,14 +83,39 @@ describe("AuthSessionPgRepository", () => {
   });
 
   describe("create", () => {
-    it("inserts the session row keyed by its session id", async () => {
+    const authVersion = 3;
+
+    function selectForUpdateChain(rows: unknown[]) {
+      return {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockReturnThis(),
+        for: vi.fn().mockResolvedValue(rows),
+      };
+    }
+
+    it("inserts the session only when the user matches the verified auth version", async () => {
+      const chain = selectForUpdateChain([{ id: userId }]);
+      tx.select.mockReturnValueOnce(chain);
       const values = vi.fn().mockResolvedValueOnce(undefined);
       tx.insert.mockReturnValueOnce({ values });
 
-      await repository.create(userId, sessionId, expiresAt);
+      await expect(repository.create(userId, sessionId, expiresAt, authVersion)).resolves.toBe(
+        true,
+      );
 
+      expect(chain.for).toHaveBeenCalledWith("update");
       expect(tx.insert).toHaveBeenCalledWith(authSessions);
       expect(values).toHaveBeenCalledWith({ id: sessionId, userId, expiresAt });
+    });
+
+    it("returns false and skips the insert when the user row no longer matches", async () => {
+      tx.select.mockReturnValueOnce(selectForUpdateChain([]));
+
+      await expect(repository.create(userId, sessionId, expiresAt, authVersion)).resolves.toBe(
+        false,
+      );
+
+      expect(tx.insert).not.toHaveBeenCalled();
     });
   });
 

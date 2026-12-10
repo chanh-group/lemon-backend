@@ -218,7 +218,11 @@ export class UserPgRepository implements UserRepository {
     return result;
   }
 
-  async updatePasswordHash(id: string, hash: string, expectedHash?: string): Promise<boolean> {
+  async updatePasswordHash(
+    id: string,
+    hash: string,
+    expectedHash?: string,
+  ): Promise<number | null> {
     return this.db.transaction(async (tx) => {
       const updated = await tx
         .update(users)
@@ -234,11 +238,11 @@ export class UserPgRepository implements UserRepository {
             expectedHash === undefined ? undefined : eq(users.passwordHash, expectedHash),
           ),
         )
-        .returning({ id: users.id });
-      if (updated.length === 0) return false;
+        .returning({ id: users.id, authVersion: users.authVersion });
+      if (updated.length === 0) return null;
       await tx.delete(authSessions).where(eq(authSessions.userId, id));
       await tx.execute(sql`select pg_notify(${AUTH_REVOCATION_CHANNEL}, ${`u:${id}`})`);
-      return true;
+      return updated[0].authVersion - 1;
     });
   }
 

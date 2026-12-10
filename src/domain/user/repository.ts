@@ -25,7 +25,7 @@ export interface UserRepository {
     limit: number,
   ): Promise<CursorPage<UserSummary>>;
   create(data: NewUser): Promise<UserProfile>;
-  updatePasswordHash(id: string, hash: string, expectedHash?: string): Promise<boolean>;
+  updatePasswordHash(id: string, hash: string, expectedHash?: string): Promise<number | null>;
   updateProfile(
     id: string,
     data: Partial<Pick<User, "fullName" | "avatarUrl" | "bio" | "phone">>,

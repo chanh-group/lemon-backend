@@ -96,6 +96,7 @@ describe("AuthService", () => {
     sessions = {
       create: vi.fn(async (userId, sessionId) => {
         active.set(sessionId, userId);
+        return true;
       }),
       isActive: vi.fn(async (userId, sessionId) => active.get(sessionId) === userId),
       findAuthState: vi.fn(async (userId, sessionId) => ({
@@ -108,6 +109,10 @@ describe("AuthService", () => {
         if (active.get(sessionId) === userId) active.delete(sessionId);
       }),
       revokeAll: revokeAllMock,
+      revokeVersion: vi.fn(async (userId) => {
+        await revokeAllMock(userId);
+        return true;
+      }),
       purgeExpired: vi.fn().mockResolvedValue(0),
     };
 
@@ -605,7 +610,7 @@ describe("AuthService", () => {
       ).resolves.toBe(true);
     });
 
-    it("resets password and revokes all sessions on valid OTP", async () => {
+    it("resets password, revokes the old session family, and keeps a concurrent login", async () => {
       // Store forgot OTP in cache
       await cacheStore.setRaw(
         `forgot_otp:${mockUser.email}`,
@@ -616,8 +621,8 @@ describe("AuthService", () => {
       mockUserRepo.findByEmail.mockResolvedValueOnce(mockUser);
       const cleanup = vi.spyOn(cacheStore, "revokeRefreshFamily");
       mockUserRepo.updatePasswordHash.mockImplementationOnce(async () => {
-        await sessions.create(mockUser.id, "new-session", new Date());
-        return true;
+        await sessions.create(mockUser.id, "new-session", new Date(), 0);
+        return 0;
       });
 
       await authService.forgotPasswordReset({
@@ -658,7 +663,7 @@ describe("AuthService", () => {
       vi.spyOn(authService, "hashPassword").mockResolvedValue("hash");
       mockUserRepo.updatePasswordHash.mockImplementation(async () => {
         await cacheStore.setRaw(key, JSON.stringify({ code: "123456", attempts: 0 }), 120);
-        return true;
+        return 0;
       });
 
       await authService.forgotPasswordReset({
@@ -749,12 +754,12 @@ describe("AuthService", () => {
       );
     });
 
-    it("updates password and revokes all sessions when old password matches", async () => {
+    it("updates password, revokes the old session family, and keeps a concurrent login", async () => {
       mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
       const cleanup = vi.spyOn(cacheStore, "revokeRefreshFamily");
       mockUserRepo.updatePasswordHash.mockImplementationOnce(async () => {
-        await sessions.create(mockUser.id, "new-session", new Date());
-        return true;
+        await sessions.create(mockUser.id, "new-session", new Date(), 0);
+        return 0;
       });
 
       await authService.changePassword(mockUser.id, {
@@ -774,7 +779,7 @@ describe("AuthService", () => {
 
     it("rejects a concurrent password change using an obsolete password", async () => {
       mockUserRepo.findPasswordById.mockResolvedValueOnce(mockUser);
-      mockUserRepo.updatePasswordHash.mockResolvedValueOnce(false);
+      mockUserRepo.updatePasswordHash.mockResolvedValueOnce(null);
       await expectBusinessError(
         authService.changePassword(mockUser.id, {
           oldPassword: "MatKhau#123",

@@ -173,7 +173,7 @@ export class UserService {
   }
 
   async updatePasswordHash(id: string, hash: string): Promise<void> {
-    if (!(await this.userRepo.updatePasswordHash(id, hash))) {
+    if ((await this.userRepo.updatePasswordHash(id, hash)) === null) {
       throw new BusinessError("USER_NOT_FOUND");
     }
     this.logger.log("User password hash updated", { userId: id });
