@@ -29,6 +29,12 @@ export const RATE_LIMIT_STORY_REACTIONS_READ_USER_MAX = 60;
 export const RATE_LIMIT_STORY_REACTIONS_READ_IP_MAX = 180;
 export const RATE_LIMIT_CALL_INITIATE_USER_MAX = 10;
 export const RATE_LIMIT_CALL_INITIATE_IP_MAX = 30;
+export const RATE_LIMIT_CALL_MEDIA_STATE_USER_MAX = 120;
+export const RATE_LIMIT_CALL_MEDIA_STATE_IP_MAX = 600;
+export const RATE_LIMIT_CALL_JOIN_USER_MAX = 20;
+export const RATE_LIMIT_CALL_JOIN_IP_MAX = 60;
+export const RATE_LIMIT_CALL_TOKEN_USER_MAX = 60;
+export const RATE_LIMIT_CALL_TOKEN_IP_MAX = 180;
 
 export interface RateLimiter {
   checkIpLimit(action: string, ip: string, max: number, windowSecs: number): Promise<boolean>;

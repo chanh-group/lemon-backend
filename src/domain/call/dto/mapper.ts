@@ -1,7 +1,12 @@
 import type { CallWithUsers } from "../types.js";
-import type { CallResponse } from "./response.js";
+import {
+  groupCallSnapshotSchema,
+  type DirectCallResponse,
+  type GroupCallSnapshotResponse,
+} from "./response.js";
+import { SystemError } from "../../../utils/errors/system.js";
 
-export function toCallResponse(call: CallWithUsers): CallResponse {
+export function toCallResponse(call: CallWithUsers): DirectCallResponse {
   return {
     id: call.id,
     conversationId: call.conversationId,
@@ -17,4 +22,14 @@ export function toCallResponse(call: CallWithUsers): CallResponse {
     ...(call.caller && { caller: call.caller }),
     ...(call.callee && { callee: call.callee }),
   };
+}
+
+export function toGroupCallSnapshotResponse(
+  snapshot: GroupCallSnapshotResponse,
+): GroupCallSnapshotResponse {
+  const result = groupCallSnapshotSchema.safeParse(snapshot);
+  if (!result.success) {
+    throw new SystemError("internal", "Invalid group call snapshot", { cause: result.error });
+  }
+  return result.data;
 }

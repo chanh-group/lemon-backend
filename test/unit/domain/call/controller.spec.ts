@@ -38,6 +38,9 @@ describe("CallController", () => {
   let hideCallHistoryMock: Mock;
   let clearCallHistoryMock: Mock;
   let checkMixedLimitMock: Mock;
+  const joinGroupCallMock = vi.fn();
+  const leaveGroupCallMock = vi.fn();
+  const syncCallsMock = vi.fn();
 
   const mockUserId = "0193a2b1-0000-7000-8000-000000000001";
   const mockPartnerId = "0193a2b1-0000-7000-8000-000000000002";
@@ -113,6 +116,9 @@ describe("CallController", () => {
         {
           provide: CallService,
           useValue: {
+            joinGroupCall: joinGroupCallMock,
+            leaveGroupCall: leaveGroupCallMock,
+            syncCalls: syncCallsMock,
             initiateCall: initiateCallMock,
             getCallToken: getCallTokenMock,
             getActiveCall: getActiveCallMock,
@@ -148,6 +154,7 @@ describe("CallController", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    checkMixedLimitMock.mockResolvedValue(true);
   });
 
   it("POST /calls initiates a call", async () => {
@@ -222,7 +229,31 @@ describe("CallController", () => {
 
     expect(res.body.success).toBe(true);
     expect(res.body.data.status).toBe("ACCEPTED");
-    expect(acceptCallMock).toHaveBeenCalledWith(mockUserId, mockCallId);
+    expect(acceptCallMock).toHaveBeenCalledWith(mockUserId, mockCallId, {});
+  });
+
+  it("validates group join/leave bodies and dispatches the literal sync route", async () => {
+    joinGroupCallMock.mockResolvedValue({ id: mockCallId });
+    leaveGroupCallMock.mockResolvedValue({ id: mockCallId });
+    syncCallsMock.mockResolvedValue({ calls: [] });
+    await request(server)
+      .post(`/calls/${mockCallId}/join`)
+      .send({ joinAttemptId: mockConvId, previousJoinAttemptId: null })
+      .expect(200);
+    expect(joinGroupCallMock).toHaveBeenCalledWith(mockUserId, mockCallId, {
+      joinAttemptId: mockConvId,
+      previousJoinAttemptId: null,
+    });
+    await request(server).post(`/calls/${mockCallId}/join`).send({}).expect(422);
+    await request(server)
+      .post(`/calls/${mockCallId}/leave`)
+      .send({ joinAttemptId: mockConvId })
+      .expect(200);
+    expect(leaveGroupCallMock).toHaveBeenCalledWith(mockUserId, mockCallId, {
+      joinAttemptId: mockConvId,
+    });
+    await request(server).get(`/calls/sync?knownCallIds=${mockCallId}`).expect(200);
+    expect(syncCallsMock).toHaveBeenCalledWith(mockUserId, mockCallId);
   });
 
   it("POST /calls/:id/reject rejects a call", async () => {

@@ -1,6 +1,5 @@
 import type { CursorPage } from "../shared.js";
-import type { Call } from "./schema.js";
-import type { CallWithUsers } from "./types.js";
+import type { CallStatus, CallWithUsers } from "./types.js";
 
 export interface CreateCallInput {
   id?: string;
@@ -8,11 +7,11 @@ export interface CreateCallInput {
   callerId: string;
   calleeId: string;
   media: "VOICE" | "VIDEO";
-  status?: Call["status"];
+  status?: CallStatus;
 }
 
 export interface UpdateCallStatusInput {
-  status: Call["status"];
+  status: CallStatus;
   answeredAt?: Date;
   endedAt?: Date;
   endReason?: string;
@@ -21,10 +20,11 @@ export interface UpdateCallStatusInput {
 export interface CallRepository {
   createCall(input: CreateCallInput): Promise<CallWithUsers>;
   findById(callId: string): Promise<CallWithUsers | null>;
+  findByIds(callIds: readonly string[], userId: string): Promise<CallWithUsers[]>;
   findActiveCallForUser(userId: string): Promise<CallWithUsers | null>;
   updateStatus(
     callId: string,
-    expectedStatuses: Array<Call["status"]>,
+    expectedStatuses: CallStatus[],
     updates: UpdateCallStatusInput,
   ): Promise<CallWithUsers | null>;
   findCallsByConversation(

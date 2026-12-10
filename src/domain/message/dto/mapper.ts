@@ -129,6 +129,12 @@ export function toMessageResponse(
           endedAt: message.call.endedAt,
           endReason: message.call.endReason,
           durationSecs: message.call.durationSecs ?? 0,
+          ...(message.call.kind === "GROUP" && {
+            kind: "GROUP" as const,
+            joinedCount: message.call.joinedCount ?? 0,
+            hostUserId: message.call.hostUserId ?? null,
+            placeholderMessageId: message.id,
+          }),
         },
       }),
     body: message.deletedAt ? null : message.body,

@@ -3,9 +3,10 @@ import { AuthModule } from "../auth/module.js";
 import { ChatGateway } from "./gateway.js";
 import { RealtimeService } from "./service.js";
 import { ConversationPgRepository } from "../conversation/pg.js";
+import { RateLimitModule } from "../../middleware/ratelimit.module.js";
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, RateLimitModule],
   providers: [ChatGateway, RealtimeService, ConversationPgRepository],
   exports: [RealtimeService, ChatGateway],
 })

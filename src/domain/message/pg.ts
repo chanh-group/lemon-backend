@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, asc, eq, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, isNull, ne, notExists, sql } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { get_env } from "../../helpers/index.js";
@@ -11,7 +11,7 @@ import {
   messageNotHiddenForViewer,
   messageVisibleToParticipant,
 } from "../conversation/visibility.js";
-import { calls } from "../call/schema.js";
+import { calls, callParticipants } from "../call/schema.js";
 import { users } from "../user/schema.js";
 import { friendships } from "../friend/schema.js";
 import { DEFAULT_MESSAGE_PAGE_SIZE, MAX_MESSAGE_PAGE_SIZE } from "../pagination.constants.js";
@@ -705,6 +705,9 @@ export class MessagePgRepository implements MessageRepository {
             ended_at: Date | string | null;
             end_reason: string | null;
             duration_secs: number | null;
+            call_kind: "DIRECT" | "GROUP" | null;
+            joined_count: number | null;
+            host_user_id: string | null;
           }>(sql`
         SELECT 'attachment'::text AS detail_type, message_attachments.message_id, message_attachments.id,
           message_attachments.kind::text AS kind, message_attachments.object_key,
@@ -715,7 +718,8 @@ export class MessagePgRepository implements MessageRepository {
           NULL::uuid AS conversation_id, NULL::uuid AS caller_id, NULL::uuid AS callee_id,
           NULL::text AS media, NULL::text AS status,
           NULL::timestamptz AS started_at, NULL::timestamptz AS answered_at,
-          NULL::timestamptz AS ended_at, NULL::text AS end_reason, NULL::integer AS duration_secs
+          NULL::timestamptz AS ended_at, NULL::text AS end_reason, NULL::integer AS duration_secs,
+          NULL::text AS call_kind, NULL::integer AS joined_count, NULL::uuid AS host_user_id
         FROM message_attachments
         WHERE ${inArray(messageAttachments.messageId, messageIds)}
         UNION ALL
@@ -724,7 +728,8 @@ export class MessagePgRepository implements MessageRepository {
           NULL::bigint, NULL::integer, NULL::integer, NULL::integer,
           message_reactions.user_id, message_reactions.emoji,
           NULL::uuid, NULL::uuid, NULL::uuid, NULL::text, NULL::text,
-          NULL::timestamptz, NULL::timestamptz, NULL::timestamptz, NULL::text, NULL::integer
+          NULL::timestamptz, NULL::timestamptz, NULL::timestamptz, NULL::text, NULL::integer,
+          NULL::text, NULL::integer, NULL::uuid
         FROM message_reactions
         WHERE ${inArray(messageReactions.messageId, messageIds)}
         UNION ALL
@@ -734,8 +739,14 @@ export class MessagePgRepository implements MessageRepository {
           NULL::uuid, NULL::text,
           calls.conversation_id, calls.caller_id, calls.callee_id,
           calls.media::text, calls.status::text, calls.started_at,
-          calls.answered_at, calls.ended_at, calls.end_reason, calls.duration_secs
+          calls.answered_at, calls.ended_at, calls.end_reason, calls.duration_secs,
+          calls.kind::text, roster.joined_count, roster.host_user_id
         FROM calls
+        LEFT JOIN (
+          SELECT call_id, (count(*) FILTER (WHERE state = 'JOINED'))::int AS joined_count,
+            (array_agg(user_id) FILTER (WHERE is_host))[1] AS host_user_id
+          FROM call_participants WHERE ${inArray(callParticipants.callId, callIds)} GROUP BY call_id
+        ) roster ON roster.call_id = calls.id
         WHERE ${inArray(calls.id, callIds)}
       `);
 
@@ -770,7 +781,7 @@ export class MessagePgRepository implements MessageRepository {
                 id: row.id!,
                 conversationId: row.conversation_id!,
                 callerId: row.caller_id!,
-                calleeId: row.callee_id!,
+                calleeId: row.callee_id,
                 media: row.media as NonNullable<MessageWithAttachments["call"]>["media"],
                 status: row.status as NonNullable<MessageWithAttachments["call"]>["status"],
                 startedAt: new Date(row.started_at!),
@@ -778,6 +789,11 @@ export class MessagePgRepository implements MessageRepository {
                 endedAt: row.ended_at ? new Date(row.ended_at) : null,
                 endReason: row.end_reason,
                 durationSecs: row.duration_secs,
+                ...(row.call_kind === "GROUP" && {
+                  kind: "GROUP" as const,
+                  joinedCount: row.joined_count ?? 0,
+                  hostUserId: row.host_user_id,
+                }),
               });
             }
           }
@@ -1073,7 +1089,19 @@ export class MessagePgRepository implements MessageRepository {
     const [attachments, reactions, call] = await Promise.all([
       this.db.select().from(messageAttachments).where(eq(messageAttachments.messageId, messageId)),
       this.db.select().from(messageReactions).where(eq(messageReactions.messageId, messageId)),
-      msg.callId ? this.db.select().from(calls).where(eq(calls.id, msg.callId)).limit(1) : [],
+      msg.callId
+        ? this.db
+            .select({
+              ...getTableColumns(calls),
+              joinedCount: sql<number>`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT count(*)::int FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.state} = 'JOINED') ELSE 0 END`,
+              hostUserId: sql<
+                string | null
+              >`CASE WHEN ${calls.kind} = 'GROUP' THEN (SELECT ${callParticipants.userId} FROM ${callParticipants} WHERE ${callParticipants.callId} = ${calls.id} AND ${callParticipants.isHost} LIMIT 1) ELSE NULL END`,
+            })
+            .from(calls)
+            .where(eq(calls.id, msg.callId))
+            .limit(1)
+        : [],
     ]);
     return { ...msg, attachments, reactions, call: call[0] };
   }

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import * as schema from "../../../src/configs/schema.js";
 
 describe("Database Schema Exports", () => {
-  it("should export all 13 domain tables", () => {
+  it("exports domain tables including group call participants", () => {
     expect(schema.users).toBeDefined();
     expect(schema.friendships).toBeDefined();
     expect(schema.conversations).toBeDefined();
@@ -12,6 +12,7 @@ describe("Database Schema Exports", () => {
     expect(schema.messages).toBeDefined();
     expect(schema.messageAttachments).toBeDefined();
     expect(schema.calls).toBeDefined();
+    expect(schema.callParticipants).toBeDefined();
     expect(schema.stories).toBeDefined();
     expect(schema.storyViews).toBeDefined();
     expect(schema.storyReactions).toBeDefined();
@@ -20,13 +21,15 @@ describe("Database Schema Exports", () => {
     expect(schema.notes).toBeDefined();
   });
 
-  it("should export all 10 enums", () => {
+  it("exports domain enums including call kinds and participant states", () => {
     expect(schema.friendshipStatusEnum).toBeDefined();
     expect(schema.conversationKindEnum).toBeDefined();
     expect(schema.participantRoleEnum).toBeDefined();
     expect(schema.messageKindEnum).toBeDefined();
     expect(schema.attachmentKindEnum).toBeDefined();
     expect(schema.callMediaEnum).toBeDefined();
+    expect(schema.callKindEnum).toBeDefined();
+    expect(schema.callParticipantStateEnum).toBeDefined();
     expect(schema.callStatusEnum).toBeDefined();
     expect(schema.storyKindEnum).toBeDefined();
     expect(schema.storyReactionKindEnum).toBeDefined();

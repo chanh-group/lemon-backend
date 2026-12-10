@@ -31,6 +31,8 @@ import {
   getGroupAvatarUrls as getGroupAvatarUrlsFromDb,
 } from "./avatar-cleanup.pg.js";
 import { groupAvatarObjectKeyFromUrl } from "../../utils/storage/avatar.js";
+import { revokeGroupCallMembership } from "../call/group/pg.js";
+import type { GroupMembershipScope } from "../call/group/repository.js";
 
 const partnerParticipants = alias(conversationParticipants, "partner_participants");
 const lastSender = alias(users, "last_message_sender");
@@ -437,7 +439,12 @@ export class ConversationPgRepository implements ConversationRepository {
     });
   }
 
-  async removeGroupMember(conversationId: string, actorId: string, userId: string): Promise<void> {
+  async removeGroupMember(
+    conversationId: string,
+    actorId: string,
+    userId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<void> {
     await this.db.transaction(async (tx) => {
       const [group] = await tx
         .select({ kind: conversations.kind })
@@ -486,6 +493,7 @@ export class ConversationPgRepository implements ConversationRepository {
         .update(conversations)
         .set({ unreadRevision: sql`${conversations.unreadRevision} + 1` })
         .where(eq(conversations.id, conversationId));
+      await revokeGroupCallMembership(tx, conversationId, [userId], false, callScope);
     });
   }
 
@@ -663,7 +671,11 @@ export class ConversationPgRepository implements ConversationRepository {
         );
     });
   }
-  async leaveGroup(conversationId: string, userId: string): Promise<{ closed: boolean }> {
+  async leaveGroup(
+    conversationId: string,
+    userId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<{ closed: boolean }> {
     return this.db.transaction(async (tx) => {
       const [group] = await tx
         .select()
@@ -720,11 +732,16 @@ export class ConversationPgRepository implements ConversationRepository {
           ...(closed ? { deletedAt: sql`now()` } : {}),
         })
         .where(eq(conversations.id, conversationId));
+      await revokeGroupCallMembership(tx, conversationId, [userId], closed, callScope);
       return { closed };
     });
   }
 
-  async disbandGroup(conversationId: string, actorId: string): Promise<string[]> {
+  async disbandGroup(
+    conversationId: string,
+    actorId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<string[]> {
     return this.db.transaction(async (tx) => {
       const [group] = await tx
         .select({
@@ -778,7 +795,9 @@ export class ConversationPgRepository implements ConversationRepository {
         .update(conversations)
         .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
         .where(eq(conversations.id, conversationId));
-      return active.map((member) => member.userId);
+      const memberIds = active.map((member) => member.userId);
+      await revokeGroupCallMembership(tx, conversationId, memberIds, true, callScope);
+      return memberIds;
     });
   }
 

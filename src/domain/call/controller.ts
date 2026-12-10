@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Headers,
+  Header,
   HttpCode,
   HttpStatus,
   Inject,
@@ -18,6 +19,10 @@ import {
   RATE_LIMIT_CALL_INITIATE_IP_MAX,
   RATE_LIMIT_CALL_INITIATE_USER_MAX,
   RATE_LIMIT_WINDOW_SECS,
+  RATE_LIMIT_CALL_JOIN_USER_MAX,
+  RATE_LIMIT_CALL_JOIN_IP_MAX,
+  RATE_LIMIT_CALL_TOKEN_USER_MAX,
+  RATE_LIMIT_CALL_TOKEN_IP_MAX,
   assertMixedRateLimit,
   extractClientIp,
   type RateLimiter,
@@ -29,6 +34,12 @@ import {
   endCallSchema,
   initiateCallSchema,
   rejectCallSchema,
+  acceptCallSchema,
+  groupJoinSchema,
+  groupLeaveSchema,
+  type GroupJoinDto,
+  type GroupLeaveDto,
+  type AcceptCallDto,
   type EndCallDto,
   type InitiateCallDto,
   type RejectCallDto,
@@ -63,9 +74,23 @@ export class CallController {
   }
 
   @Get(":id/token")
-  async getCallToken(@Req() req: { user?: unknown }, @Param("id", ParseUUIDPipe) id: string) {
+  @Header("Cache-Control", "no-store")
+  async getCallToken(
+    @Req() req: { user?: unknown; ip?: string },
+    @Param("id", ParseUUIDPipe) id: string,
+    @Query("joinAttemptId") attemptId?: string,
+  ) {
     const { id: userId }: AuthUser = getAuthUser(req);
-    const data = await this.service.getCallToken(userId, id);
+    await assertMixedRateLimit(
+      this.rateLimiter,
+      "call-token",
+      userId,
+      extractClientIp(req),
+      RATE_LIMIT_CALL_TOKEN_USER_MAX,
+      RATE_LIMIT_CALL_TOKEN_IP_MAX,
+      RATE_LIMIT_WINDOW_SECS,
+    );
+    const data = await this.service.getCallToken(userId, id, attemptId);
     return ok(data);
   }
 
@@ -74,6 +99,12 @@ export class CallController {
     const { id: userId }: AuthUser = getAuthUser(req);
     const call = await this.service.getActiveCall(userId);
     return ok({ call });
+  }
+
+  @Get("sync")
+  @Header("Cache-Control", "no-store")
+  async syncCalls(@Req() req: { user?: unknown }, @Query("knownCallIds") knownCallIds?: string) {
+    return ok(await this.service.syncCalls(getAuthUser(req).id, knownCallIds));
   }
 
   @Get(":id")
@@ -105,10 +136,55 @@ export class CallController {
 
   @Post(":id/accept")
   @HttpCode(HttpStatus.OK)
-  async acceptCall(@Req() req: { user?: unknown }, @Param("id", ParseUUIDPipe) id: string) {
+  @Header("Cache-Control", "no-store")
+  async acceptCall(
+    @Req() req: { user?: unknown; ip?: string },
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body({ schema: acceptCallSchema }) dto: AcceptCallDto,
+  ) {
     const { id: userId }: AuthUser = getAuthUser(req);
-    const data = await this.service.acceptCall(userId, id);
+    await assertMixedRateLimit(
+      this.rateLimiter,
+      "join-call",
+      userId,
+      extractClientIp(req),
+      RATE_LIMIT_CALL_JOIN_USER_MAX,
+      RATE_LIMIT_CALL_JOIN_IP_MAX,
+      RATE_LIMIT_WINDOW_SECS,
+    );
+    const data = await this.service.acceptCall(userId, id, dto);
     return ok(data);
+  }
+
+  @Post(":id/join")
+  @HttpCode(HttpStatus.OK)
+  @Header("Cache-Control", "no-store")
+  async joinCall(
+    @Req() req: { user?: unknown; ip?: string },
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body({ schema: groupJoinSchema }) dto: GroupJoinDto,
+  ) {
+    const userId = getAuthUser(req).id;
+    await assertMixedRateLimit(
+      this.rateLimiter,
+      "join-call",
+      userId,
+      extractClientIp(req),
+      RATE_LIMIT_CALL_JOIN_USER_MAX,
+      RATE_LIMIT_CALL_JOIN_IP_MAX,
+      RATE_LIMIT_WINDOW_SECS,
+    );
+    return ok(await this.service.joinGroupCall(userId, id, dto));
+  }
+
+  @Post(":id/leave")
+  @HttpCode(HttpStatus.OK)
+  async leaveCall(
+    @Req() req: { user?: unknown },
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body({ schema: groupLeaveSchema }) dto: GroupLeaveDto,
+  ) {
+    return ok(await this.service.leaveGroupCall(getAuthUser(req).id, id, dto));
   }
 
   @Post(":id/reject")
