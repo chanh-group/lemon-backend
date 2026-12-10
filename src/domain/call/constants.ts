@@ -11,7 +11,7 @@ export const CALL_ACTIVE_LOCK_TTL_SECONDS = 18_000; // 5 hours Redis lock TTL fo
 export const LIVEKIT_TOKEN_TTL_SECONDS = 60; // 1 minute LiveKit JWT token TTL
 export const CALL_STALE_CLEANUP_CRON_EXPRESSION = "*/5 * * * *"; // Every 5 minutes
 
-// Canonical call wire values. Keep request allowlists narrower than internal reasons.
+// Canonical direct-call wire values. Keep request allowlists narrower than internal reasons.
 export const CALL_MEDIA = {
   VOICE: "VOICE",
   VIDEO: "VIDEO",
@@ -54,3 +54,15 @@ export const CALL_END_REQUEST_REASON = {
   WINDOW_CLOSED: "WINDOW_CLOSED",
   USER_HANGUP: "USER_HANGUP",
 } as const;
+
+export const GROUP_CALL_JOIN_TIMEOUT_MS = 30_000;
+export const GROUP_CALL_SYNC_MAX_IDS = 50;
+export const GROUP_CALL_MIN_MEMBERS = 2;
+export const GROUP_CALL_LOCK_BUFFER_SECONDS = 60;
+export const GROUP_CALL_CLEANUP_RETRY_MS = 10_000;
+export const CALL_CLEANUP_BATCH_SIZE = 100;
+export const CALL_CLEANUP_LEASE_MS = 30_000;
+export const GROUP_CALL_LEASE_HEARTBEAT_MS = 25_000;
+export const GROUP_CALL_LEASE_TTL_MS = 60_000;
+export const GROUP_CALL_ORPHAN_GRACE_MS = 15_000;
+export const GROUP_CALL_MEMBERSHIP_HANDLER = Symbol("GROUP_CALL_MEMBERSHIP_HANDLER");

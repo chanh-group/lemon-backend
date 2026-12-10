@@ -1,0 +1,1 @@
+ALTER TABLE "call_participants" ADD COLUMN "reconnect_expires_at" timestamp with time zone;

@@ -22,6 +22,7 @@ import { UserService } from "../user/service.js";
 import { convRoom, userRoom } from "./rooms.js";
 import {
   CALL_DISCONNECT_HANDLER,
+  GROUP_CALL_SOCKET_HANDLER,
   type CallDisconnectHandler,
   REALTIME_EVENTS,
   REDIS_DISCONNECT_GRACE_MS,
@@ -32,12 +33,15 @@ import {
 import { SocketAuthenticator } from "./auth.js";
 import { PresenceTracker } from "./presence.js";
 import { handleTypingEvent } from "./typing.js";
-import type { SocketReadyEvent } from "./types.js";
+import type { SocketReadyEvent, GroupCallSocketHandler } from "./types.js";
 import { JWT_CONFIG } from "../auth/constants.js";
 import type { JwtConfig } from "../auth/jwt.js";
 import { AUTH_SESSION_REPOSITORY, type AuthSessionRepository } from "../auth/repository.js";
 import { AuthRevocationListener } from "../auth/pg.js";
 import { get_env } from "../../helpers/index.js";
+import { RATE_LIMITER, type RateLimiter } from "../../middleware/ratelimit.js";
+import { GroupCallSocketTransport } from "./call.js";
+import type { CallMediaStateAck } from "./dto/response.js";
 
 const logger = new Logger("ChatGateway");
 const frontendUrl = get_env("FRONTEND_URL", DEFAULT_FRONTEND_URL);
@@ -60,6 +64,7 @@ export class ChatGateway
   private readonly pendingConnections = new WeakMap<Socket, Promise<void>>();
   private readonly auth: SocketAuthenticator;
   private readonly presence: PresenceTracker;
+  private readonly groupCalls: GroupCallSocketTransport;
   // Pending forced disconnect while a sustained Redis outage is being debounced
   private redisDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -71,9 +76,15 @@ export class ChatGateway
     @Inject(AUTH_SESSION_REPOSITORY) private readonly sessions: AuthSessionRepository,
     private readonly revocations: AuthRevocationListener,
     private readonly moduleRef: ModuleRef,
+    @Inject(RATE_LIMITER) rateLimiter: RateLimiter,
   ) {
     this.auth = new SocketAuthenticator(this.jwt, this.revocations);
     this.presence = new PresenceTracker(this.userService, this.redis);
+    this.groupCalls = new GroupCallSocketTransport({
+      rateLimiter,
+      resolveHandler: () => this.resolveGroupCallHandler(),
+      isAvailable: () => !this.redis || this.redis.status === "ready",
+    });
     if (this.redis && typeof this.redis.on === "function") {
       // Debounce failure events into a sustained-outage signal: a single
       // transient error must never force a reconnect wave across all sockets.
@@ -179,6 +190,8 @@ export class ChatGateway
       ?.handleUserReconnect(userId)
       .catch((err: unknown) => logger.debug("Call reconnect callback failed", { userId, err }));
 
+    await this.groupCalls.handleSocketConnected(client);
+
     if (!client.disconnected) {
       client.emit(REALTIME_EVENTS.READY, { userId } satisfies SocketReadyEvent);
     }
@@ -200,6 +213,9 @@ export class ChatGateway
         .catch((err: unknown) => logger.debug("Call disconnect callback failed", { userId, err }));
     }
 
+    // Group calls follow their controlling socket, even while other chat tabs remain online.
+    await this.groupCalls.handleSocketDisconnected(client);
+
     logger.log(
       `User disconnected: ${userId} (socket ${client.id}, remaining: ${Math.max(0, currentConns)})`,
     );
@@ -215,6 +231,16 @@ export class ChatGateway
   private resolveCallHandler(): CallDisconnectHandler | undefined {
     try {
       return this.moduleRef.get<CallDisconnectHandler>(CALL_DISCONNECT_HANDLER, { strict: false });
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveGroupCallHandler(): GroupCallSocketHandler | undefined {
+    try {
+      return this.moduleRef.get<GroupCallSocketHandler>(GROUP_CALL_SOCKET_HANDLER, {
+        strict: false,
+      });
     } catch {
       return undefined;
     }
@@ -332,5 +358,13 @@ export class ChatGateway
     const userId = client.data?.userId as string;
     if (!userId) return;
     await this.presence.ping(userId);
+  }
+
+  @SubscribeMessage(SUBSCRIBE_EVENTS.CALL_MEDIA_STATE)
+  async handleCallMediaState(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: unknown,
+  ): Promise<CallMediaStateAck> {
+    return this.groupCalls.handleMediaState(client, data, this.pendingConnections.get(client));
   }
 }

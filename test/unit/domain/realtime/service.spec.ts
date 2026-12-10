@@ -4,6 +4,7 @@ import { REALTIME_EVENTS } from "../../../../src/domain/realtime/constants.js";
 import { callRoom, convRoom, userRoom } from "../../../../src/domain/realtime/rooms.js";
 import type { ChatGateway } from "../../../../src/domain/realtime/gateway.js";
 import type { MessageResponse } from "../../../../src/domain/message/dto/response.js";
+import { groupCallEvents, ids } from "./fixtures.js";
 
 const message = { id: "m1" } as MessageResponse;
 
@@ -11,6 +12,104 @@ describe("RealtimeService", () => {
   function createService(to: ReturnType<typeof vi.fn>): RealtimeService {
     return new RealtimeService({ server: { to } } as unknown as ChatGateway);
   }
+
+  describe("group call events", () => {
+    it.each(groupCallEvents)(
+      "emits $event once to the appropriate room union",
+      ({ event, payload }) => {
+        const emit = vi.fn();
+        const to = vi.fn().mockReturnValue({ emit });
+        const service = createService(to);
+        const contaminated = {
+          ...payload,
+          token: "private-token",
+          livekit: { token: "private-token" },
+          myState: "LEFT",
+          myJoinAttemptId: ids.attempt,
+          joinEligibility: "BUSY",
+        };
+        service.emitGroupCallEvent(event, contaminated, [ids.caller, ids.member, ids.member]);
+
+        const userOnly: ReadonlySet<string> = new Set([
+          REALTIME_EVENTS.CALL_UPDATED,
+          REALTIME_EVENTS.CALL_HISTORY_UPDATED,
+          REALTIME_EVENTS.CALL_TIMELINE_UPDATED,
+        ]);
+        const expectedRooms =
+          event === REALTIME_EVENTS.CALL_INCOMING
+            ? [userRoom(ids.member)]
+            : userOnly.has(event)
+              ? [userRoom(ids.caller), userRoom(ids.member)]
+              : [callRoom(ids.call), userRoom(ids.caller), userRoom(ids.member)];
+        expect(to).toHaveBeenCalledExactlyOnceWith(expectedRooms);
+        expect(emit).toHaveBeenCalledExactlyOnceWith(event, payload);
+        const serialized = JSON.stringify(emit.mock.calls);
+        expect(serialized).not.toContain("private-token");
+        expect(serialized).not.toContain("myState");
+        expect(serialized).not.toContain("myJoinAttemptId");
+        expect(serialized).not.toContain("joinEligibility");
+      },
+    );
+
+    it("strips nested caller credentials from incoming invitations", () => {
+      const emit = vi.fn();
+      const service = createService(vi.fn().mockReturnValue({ emit }));
+      const invitation = groupCallEvents[0].payload;
+      if (!("caller" in invitation)) throw new Error("Missing incoming fixture");
+      service.emitGroupCallEvent(
+        REALTIME_EVENTS.CALL_INCOMING,
+        {
+          ...invitation,
+          caller: { ...invitation.caller, token: "nested-secret" },
+        } as typeof invitation,
+        [ids.member],
+      );
+      expect(emit).toHaveBeenCalledOnce();
+      expect(JSON.stringify(emit.mock.calls)).not.toContain("nested-secret");
+    });
+
+    it("still reaches all tabs of a removed participant after their call room was revoked", () => {
+      const emit = vi.fn();
+      const to = vi.fn().mockReturnValue({ emit });
+      const service = createService(to);
+      const { event, payload } = groupCallEvents[7];
+      service.emitGroupCallEvent(event, payload, []);
+      expect(to).toHaveBeenCalledWith([callRoom(ids.call), userRoom(ids.member)]);
+      expect(emit).toHaveBeenCalledOnce();
+    });
+
+    it("does not fall back to the conversation room when there are no authorized invitation recipients", () => {
+      const to = vi.fn();
+      const service = createService(to);
+      service.emitGroupCallEvent(groupCallEvents[0].event, groupCallEvents[0].payload, [
+        ids.caller,
+      ]);
+      expect(to).not.toHaveBeenCalled();
+    });
+
+    it("does not broadcast invalid payloads or fail the committed business action", () => {
+      const to = vi.fn();
+      const service = createService(to);
+      expect(() =>
+        service.emitGroupCallEvent(
+          REALTIME_EVENTS.CALL_HISTORY_UPDATED,
+          { kind: "GROUP", callId: "bad-id", conversationId: ids.conversation },
+          [ids.caller],
+        ),
+      ).not.toThrow();
+      expect(to).not.toHaveBeenCalled();
+    });
+
+    it("contains socket delivery failures and uninitialized-server delivery", () => {
+      const to = vi.fn(() => {
+        throw new Error("socket down");
+      });
+      const { event, payload } = groupCallEvents[1];
+      expect(() => createService(to).emitGroupCallEvent(event, payload, [])).not.toThrow();
+      const service = new RealtimeService({ server: undefined } as unknown as ChatGateway);
+      expect(() => service.emitGroupCallEvent(event, payload, [])).not.toThrow();
+    });
+  });
 
   describe("emitNewMessage", () => {
     it("sends correlation only to the sender and omits it from the conversation broadcast", () => {

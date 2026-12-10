@@ -39,6 +39,7 @@ export async function backfillCallEvents(
       .from(calls)
       .where(
         and(
+          eq(calls.kind, "DIRECT"),
           inArray(calls.status, TERMINAL),
           cursor ? gt(calls.id, cursor) : undefined,
           notExists(

@@ -23,7 +23,11 @@ describe("canonical call wire contract", () => {
       "FAILED",
     ]);
     expect(callMediaEnum.enumValues).toEqual(["VOICE", "VIDEO"]);
-    expect(callStatusEnum.enumValues).toEqual(Object.values(CALL_STATUS));
+    expect(callStatusEnum.enumValues).toEqual([
+      ...Object.values(CALL_STATUS),
+      "GROUP_INIT",
+      "GROUP_ACTIVE",
+    ]);
   });
 
   it("keeps internal reasons separate from command allowlists", () => {

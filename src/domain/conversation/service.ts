@@ -1,4 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
+import { GROUP_CALL_MEMBERSHIP_HANDLER } from "../call/constants.js";
+import type { GroupMembershipHandler, GroupMembershipScope } from "../call/group/repository.js";
 import { createHash } from "node:crypto";
 import type { CursorPage } from "../shared.js";
 import { BusinessError } from "../../utils/errors/business.js";
@@ -120,6 +123,7 @@ export class ConversationService {
     @Optional() @Inject(REDIS_CLIENT) private readonly redis: Redis | null,
     @Optional() @Inject(RedisHealthService) private readonly redisHealth?: RedisHealthService,
     @Optional() @Inject(RedisMetricsService) private readonly metrics?: RedisMetricsService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   async getOrCreateDirect(userId: string, targetUserId: string): Promise<ConversationResponse> {
@@ -272,22 +276,29 @@ export class ConversationService {
     actorId: string,
     targetId: string,
   ): Promise<void> {
-    await this.requireGroupManager(conversationId, actorId);
-    if (actorId === targetId) throw new BusinessError("BAD_REQUEST");
-    const target = await this.convRepo.getGroupMembership(conversationId, targetId);
-    if (!target) throw new BusinessError("FORBIDDEN");
-    await this.convRepo.removeGroupMember(conversationId, actorId, targetId);
-    this.realtimeService.leaveConversation([targetId], conversationId);
-    this.realtimeService.emitGroupEvent([targetId], REALTIME_EVENTS.MEMBER_REMOVED, {
-      conversationId,
-      userId: targetId,
-      removedBy: actorId,
+    return this.withCallMembership(conversationId, async (scope) => {
+      await this.requireGroupManager(conversationId, actorId);
+      if (actorId === targetId) throw new BusinessError("BAD_REQUEST");
+      const target = await this.convRepo.getGroupMembership(conversationId, targetId);
+      if (!target) throw new BusinessError("FORBIDDEN");
+      await this.convRepo.removeGroupMember(
+        conversationId,
+        actorId,
+        targetId,
+        ...(scope ? [scope] : []),
+      );
+      this.realtimeService.leaveConversation([targetId], conversationId);
+      this.realtimeService.emitGroupEvent([targetId], REALTIME_EVENTS.MEMBER_REMOVED, {
+        conversationId,
+        userId: targetId,
+        removedBy: actorId,
+      });
+      this.realtimeService.emitGroupEvent(
+        await this.convRepo.getParticipantUserIds(conversationId),
+        REALTIME_EVENTS.CONVERSATION_UPDATED,
+        { conversationId },
+      );
     });
-    this.realtimeService.emitGroupEvent(
-      await this.convRepo.getParticipantUserIds(conversationId),
-      REALTIME_EVENTS.CONVERSATION_UPDATED,
-      { conversationId },
-    );
   }
 
   async updateGroupTitle(conversationId: string, actorId: string, title: string): Promise<void> {
@@ -337,27 +348,54 @@ export class ConversationService {
   }
 
   async leaveGroup(conversationId: string, userId: string) {
-    const result = await this.convRepo.leaveGroup(conversationId, userId);
-    this.realtimeService.leaveConversation([userId], conversationId);
-    this.realtimeService.emitGroupEvent([userId], REALTIME_EVENTS.MEMBER_REMOVED, {
-      conversationId,
-      userId,
-      left: true,
+    return this.withCallMembership(conversationId, async (scope) => {
+      const result = await this.convRepo.leaveGroup(
+        conversationId,
+        userId,
+        ...(scope ? [scope] : []),
+      );
+      this.realtimeService.leaveConversation([userId], conversationId);
+      this.realtimeService.emitGroupEvent([userId], REALTIME_EVENTS.MEMBER_REMOVED, {
+        conversationId,
+        userId,
+        left: true,
+      });
+      this.realtimeService.emitGroupEvent(
+        await this.convRepo.getParticipantUserIds(conversationId),
+        REALTIME_EVENTS.CONVERSATION_UPDATED,
+        { conversationId },
+      );
+      return result;
     });
-    this.realtimeService.emitGroupEvent(
-      await this.convRepo.getParticipantUserIds(conversationId),
-      REALTIME_EVENTS.CONVERSATION_UPDATED,
-      { conversationId },
-    );
-    return result;
   }
 
   async disbandGroup(conversationId: string, actorId: string): Promise<void> {
-    const memberIds = await this.convRepo.disbandGroup(conversationId, actorId);
-    this.realtimeService.leaveConversation(memberIds, conversationId);
-    this.realtimeService.emitGroupEvent(memberIds, REALTIME_EVENTS.CONVERSATION_DISBANDED, {
-      conversationId,
+    return this.withCallMembership(conversationId, async (scope) => {
+      const memberIds = await this.convRepo.disbandGroup(
+        conversationId,
+        actorId,
+        ...(scope ? [scope] : []),
+      );
+      this.realtimeService.leaveConversation(memberIds, conversationId);
+      this.realtimeService.emitGroupEvent(memberIds, REALTIME_EVENTS.CONVERSATION_DISBANDED, {
+        conversationId,
+      });
     });
+  }
+
+  private withCallMembership<T>(
+    conversationId: string,
+    action: (scope?: GroupMembershipScope) => Promise<T>,
+  ): Promise<T> {
+    let handler: GroupMembershipHandler | undefined;
+    try {
+      handler = this.moduleRef?.get<GroupMembershipHandler>(GROUP_CALL_MEMBERSHIP_HANDLER, {
+        strict: false,
+      });
+    } catch {
+      /* The call module is optional in isolated conversation tests. */
+    }
+    return handler ? handler.withMembershipChange(conversationId, action) : action();
   }
 
   private joinParticipantsBestEffort(conversationId: string, participantIds: string[]): void {

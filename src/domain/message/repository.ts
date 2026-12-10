@@ -79,7 +79,7 @@ export type MessageResponseSource = Message & {
     | "endedAt"
     | "endReason"
     | "durationSecs"
-  >;
+  > & { kind?: Call["kind"]; joinedCount?: number; hostUserId?: string | null };
 };
 
 export interface AttachmentInsertData {
