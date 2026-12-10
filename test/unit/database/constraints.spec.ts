@@ -55,7 +55,8 @@ describe("Drizzle Table Constraints and Schema Metadata Verification", () => {
       const cols = getTableColumns(schema.calls);
       expect(cols.durationSecs).toBeDefined();
       expect(cols.callerId.notNull).toBe(true);
-      expect(cols.calleeId.notNull).toBe(true);
+      expect(cols.calleeId.notNull).toBe(false);
+      expect(cols.kind.default).toBe("DIRECT");
       expect(cols.status.default).toBe("INITIATED");
     });
   });
@@ -102,6 +103,8 @@ describe("Drizzle Table Constraints and Schema Metadata Verification", () => {
         "CANCELLED",
         "COMPLETED",
         "FAILED",
+        "GROUP_INIT",
+        "GROUP_ACTIVE",
       ]);
     });
 

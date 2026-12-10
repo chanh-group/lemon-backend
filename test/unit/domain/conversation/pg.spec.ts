@@ -419,7 +419,8 @@ describe("ConversationPgRepository.disbandGroup", () => {
       .mockReturnValueOnce({
         from: () => ({ where: () => ({ for: () => ({ limit: groupLimit }) }) }),
       })
-      .mockReturnValueOnce({ from: () => ({ where: async () => active }) });
+      .mockReturnValueOnce({ from: () => ({ where: async () => active }) })
+      .mockReturnValue({ from: () => ({ where: () => ({ for: async () => [] }) }) });
     const updateWhere = vi.fn().mockResolvedValue([]);
     const set = vi.fn().mockReturnValue({ where: updateWhere });
     const update = vi.fn().mockReturnValue({ set });
@@ -467,7 +468,8 @@ describe("ConversationPgRepository.disbandGroup", () => {
       .mockReturnValueOnce({
         from: () => ({ where: () => ({ for: () => ({ limit: groupLimit }) }) }),
       })
-      .mockReturnValueOnce({ from: () => ({ where: async () => active }) });
+      .mockReturnValueOnce({ from: () => ({ where: async () => active }) })
+      .mockReturnValue({ from: () => ({ where: () => ({ for: async () => [] }) }) });
     const onConflictDoNothing = vi.fn().mockResolvedValue([]);
     const values = vi.fn(() => ({ onConflictDoNothing }));
     const insert = vi.fn(() => ({ values }));
@@ -525,7 +527,8 @@ describe("ConversationPgRepository.leaveGroup admin continuity", () => {
       .mockReturnValueOnce({
         from: () => ({ where: () => ({ for: () => ({ limit: groupLimit }) }) }),
       })
-      .mockReturnValueOnce({ from: () => ({ where: async () => active }) });
+      .mockReturnValueOnce({ from: () => ({ where: async () => active }) })
+      .mockReturnValue({ from: () => ({ where: () => ({ for: async () => [] }) }) });
     const updateWhere = vi.fn().mockResolvedValue([]);
     const set = vi.fn().mockReturnValue({ where: updateWhere });
     const update = vi.fn().mockReturnValue({ set });
@@ -1419,7 +1422,7 @@ describe("ConversationPgRepository.removeGroupMember", () => {
 
     await repo.removeGroupMember(convRow.id, userAId, userCId);
 
-    expect(txSelect.forMock).toHaveBeenCalledTimes(3);
+    expect(txSelect.forMock).toHaveBeenCalledTimes(4);
     expect(txSelect.forMock).toHaveBeenCalledWith("update");
     expect(updateMock).toHaveBeenNthCalledWith(1, conversationParticipants);
     expect(updateMock).toHaveBeenNthCalledWith(2, conversations);

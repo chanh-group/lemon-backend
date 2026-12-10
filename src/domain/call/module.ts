@@ -1,7 +1,12 @@
 import { Global, Module } from "@nestjs/common";
 import { RateLimitModule } from "../../middleware/ratelimit.module.js";
 import { ConversationModule } from "../conversation/module.js";
-import { CALL_DISCONNECT_HANDLER } from "../realtime/constants.js";
+import { CALL_DISCONNECT_HANDLER, GROUP_CALL_SOCKET_HANDLER } from "../realtime/constants.js";
+import { GROUP_CALL_MEMBERSHIP_HANDLER } from "./constants.js";
+import { GroupCallService } from "./group/service.js";
+import { GroupCallPgRepository } from "./group/pg.js";
+import { GROUP_CALL_REPOSITORY } from "./group/repository.js";
+import { LiveKitMediaService } from "./media.js";
 import { RealtimeModule } from "../realtime/module.js";
 import { UserModule } from "../user/module.js";
 import { CallController } from "./controller.js";
@@ -22,11 +27,22 @@ import { CallService } from "./service.js";
       useClass: CallPgRepository,
     },
     CallService,
+    GroupCallService,
+    LiveKitMediaService,
+    { provide: GROUP_CALL_REPOSITORY, useClass: GroupCallPgRepository },
+    { provide: GROUP_CALL_SOCKET_HANDLER, useExisting: GroupCallService },
+    { provide: GROUP_CALL_MEMBERSHIP_HANDLER, useExisting: GroupCallService },
     {
       provide: CALL_DISCONNECT_HANDLER,
       useExisting: CallService,
     },
   ],
-  exports: [CALL_REPOSITORY, CallService, CALL_DISCONNECT_HANDLER],
+  exports: [
+    CALL_REPOSITORY,
+    CallService,
+    CALL_DISCONNECT_HANDLER,
+    GROUP_CALL_SOCKET_HANDLER,
+    GROUP_CALL_MEMBERSHIP_HANDLER,
+  ],
 })
 export class CallModule {}

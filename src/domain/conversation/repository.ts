@@ -60,7 +60,12 @@ export interface ConversationRepository {
     actorId: string,
     memberIds: string[],
   ): Promise<ConversationWithPartner>;
-  removeGroupMember(conversationId: string, actorId: string, userId: string): Promise<void>;
+  removeGroupMember(
+    conversationId: string,
+    actorId: string,
+    userId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<void>;
   updateGroup(conversationId: string, actorId: string, title: string): Promise<void>;
   updateGroupAvatar(conversationId: string, actorId: string, avatarUrl: string): Promise<void>;
   getGroupAvatarUrl(conversationId: string): Promise<string | null>;
@@ -74,8 +79,16 @@ export interface ConversationRepository {
     userId: string,
     role: "ADMIN" | "MEMBER",
   ): Promise<void>;
-  leaveGroup(conversationId: string, userId: string): Promise<{ closed: boolean }>;
-  disbandGroup(conversationId: string, actorId: string): Promise<string[]>;
+  leaveGroup(
+    conversationId: string,
+    userId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<{ closed: boolean }>;
+  disbandGroup(
+    conversationId: string,
+    actorId: string,
+    callScope?: GroupMembershipScope,
+  ): Promise<string[]>;
   listMembers(
     conversationId: string,
   ): Promise<import("./dto/response.js").ConversationMemberResponse[]>;
@@ -122,3 +135,4 @@ export interface ConversationRepository {
 
 export const CONVERSATION_REPOSITORY = Symbol("CONVERSATION_REPOSITORY");
 import type { CursorPage } from "../shared.js";
+import type { GroupMembershipScope } from "../call/group/repository.js";

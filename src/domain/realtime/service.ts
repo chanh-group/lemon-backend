@@ -2,7 +2,9 @@ import { Injectable, Logger } from "@nestjs/common";
 import type { MessageReactionSummary, MessageResponse } from "../message/dto/response.js";
 import { ChatGateway } from "./gateway.js";
 import { REALTIME_EVENTS } from "./constants.js";
-import { callRoom, convRoom, userRoom } from "./rooms.js";
+import { callRoom, convRoom, userRoom, groupCallEventRooms } from "./rooms.js";
+import { toGroupCallEventPayload } from "./dto/mapper.js";
+import type { GroupCallEventName, GroupCallEventPayloads } from "./dto/response.js";
 import type {
   CallAcceptedPayload,
   CallCancelledPayload,
@@ -35,6 +37,22 @@ const logger = new Logger("RealtimeService");
 @Injectable()
 export class RealtimeService {
   constructor(private readonly gateway: ChatGateway) {}
+
+  /** Emit only after commit. Caller supplies authorized users; rooms form a union for socket deduplication. */
+  emitGroupCallEvent<Event extends GroupCallEventName>(
+    event: Event,
+    payload: GroupCallEventPayloads[Event],
+    recipientUserIds: readonly string[],
+  ): void {
+    if (!this.gateway?.server) return;
+    try {
+      const data = toGroupCallEventPayload(event, payload);
+      const rooms = groupCallEventRooms(event, data, recipientUserIds);
+      if (rooms.length > 0) this.gateway.server.to(rooms).emit(event, data);
+    } catch (err) {
+      logger.error("Group call event delivery failed", { err, event });
+    }
+  }
 
   /**
    * Emit to each user room when recipients are given (viewer-dependent events),
