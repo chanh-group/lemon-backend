@@ -209,7 +209,7 @@ export class MessageService {
       if (!dto.sourceMessageId) throw new BusinessError("BAD_REQUEST");
       if (!sourceMessage) throw new BusinessError("MESSAGE_NOT_FOUND");
       if (sourceMessage) {
-        await this.assertDirectConversationAllowed(sourceMessage.conversationId, senderId);
+        await this.assertConversationReadable(sourceMessage.conversationId, senderId);
         if (
           !(await this.convRepo.canAccessMessage(
             sourceMessage.conversationId,
@@ -430,7 +430,7 @@ export class MessageService {
     after?: string,
   ): Promise<MessageTimelineResponse> {
     const [, cursorInConversation, afterInConversation] = await Promise.all([
-      this.assertDirectConversationAllowed(conversationId, userId),
+      this.assertConversationReadable(conversationId, userId),
       cursor
         ? this.convRepo.canAccessMessage(conversationId, userId, cursor)
         : Promise.resolve(true),
@@ -452,7 +452,7 @@ export class MessageService {
   }
 
   async getTimelineChanges(userId: string, conversationId: string, cursor: string) {
-    await this.assertDirectConversationAllowed(conversationId, userId);
+    await this.assertConversationReadable(conversationId, userId);
     const timeline = await this.messageRepo.findTimeline(
       conversationId,
       userId,
@@ -473,7 +473,7 @@ export class MessageService {
     limit?: number,
   ): Promise<MessageWindowResponse> {
     const [, anchorAccessible] = await Promise.all([
-      this.assertDirectConversationAllowed(conversationId, userId),
+      this.assertConversationReadable(conversationId, userId),
       this.convRepo.canAccessMessage(conversationId, userId, messageId),
     ]);
     if (!anchorAccessible) throw new BusinessError("MESSAGE_NOT_FOUND");
@@ -577,6 +577,12 @@ export class MessageService {
     return replyTarget;
   }
 
+  private async assertConversationReadable(conversationId: string, userId: string) {
+    const conversation = await this.convRepo.findById(conversationId, userId);
+    if (!conversation) throw new BusinessError("NOT_PARTICIPANT");
+    return conversation;
+  }
+
   private async assertDirectConversationAllowed(
     conversationId: string,
     userId: string,
@@ -637,7 +643,8 @@ export class MessageService {
     if (!msg) {
       throw new BusinessError("MESSAGE_NOT_FOUND");
     }
-    const directPartnerId = await this.assertDirectConversationAllowed(msg.conversationId, userId);
+    const conversation = await this.assertConversationReadable(msg.conversationId, userId);
+    const directPartnerId = conversation?.kind === "DIRECT" ? conversation.partner?.id : undefined;
     if (!(await this.convRepo.canAccessMessage(msg.conversationId, userId, msg.id)))
       throw new BusinessError("MESSAGE_NOT_FOUND");
 

@@ -87,6 +87,7 @@
   "FRIEND_REQUEST_EXISTS": "A friend request is already pending",
   "ALREADY_FRIENDS": "You are already friends",
   "FRIENDSHIP_REQUIRED": "You can message this person after they accept your friend request",
+  "CONTACT_UNAVAILABLE": "This contact is unavailable.",
   "USER_BLOCKED": "Messaging is unavailable because one of you blocked the other",
   "FRIEND_REQUEST_SENT": "Friend request sent",
   "FRIEND_REQUEST_ACCEPTED": "Friend request accepted",

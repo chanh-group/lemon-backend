@@ -43,3 +43,27 @@ export const friendships = pgTable(
 
 export type Friendship = typeof friendships.$inferSelect;
 export type NewFriendship = typeof friendships.$inferInsert;
+
+/** Directional ownership is independent of friendship and of the reverse block. */
+export const userBlocks = pgTable(
+  "user_blocks",
+  {
+    id: uuidV7("id").primaryKey(),
+    blockerId: uuid("blocker_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    blockedId: uuid("blocked_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: created("created_at"),
+  },
+  (table) => [
+    unique("user_blocks_direction_uq").on(table.blockerId, table.blockedId),
+    check("user_blocks_no_self_chk", sql`${table.blockerId} <> ${table.blockedId}`),
+    index("user_blocks_owner_page_idx").on(
+      table.blockerId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+  ],
+);

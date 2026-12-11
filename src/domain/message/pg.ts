@@ -1,3 +1,4 @@
+import { lockDirectContact } from "../friend/policy.pg.js";
 import { lockConversationForWrite, lockParticipantForWrite } from "./write-locks.pg.js";
 import {
   queueCleanupCandidates as queueCleanupCandidatesInDb,
@@ -25,7 +26,6 @@ import {
 } from "../conversation/visibility.js";
 import { calls, callParticipants } from "../call/schema.js";
 import { users } from "../user/schema.js";
-import { friendships } from "../friend/schema.js";
 import { DEFAULT_MESSAGE_PAGE_SIZE, MAX_MESSAGE_PAGE_SIZE } from "../pagination.constants.js";
 import {
   ATTACHMENT_PREVIEW_TOKEN,
@@ -286,6 +286,7 @@ export class MessagePgRepository implements MessageRepository {
   }): Promise<CreatedMessageResult> {
     try {
       return await this.db.transaction(async (tx) => {
+        await lockDirectContact(tx, messageData.conversationId, messageData.senderId);
         const conversation = await lockConversationForWrite(
           tx,
           messageData.conversationId,
@@ -301,21 +302,6 @@ export class MessagePgRepository implements MessageRepository {
           { activeOnly: false },
         );
         if (!participant || participant.leftAt) throw new BusinessError("NOT_PARTICIPANT");
-        if (messageData.requiredFriendship) {
-          const [userLow, userHigh] = [
-            messageData.requiredFriendship.userAId,
-            messageData.requiredFriendship.userBId,
-          ].sort();
-          const [relation] = await tx
-            .select({ status: friendships.status })
-            .from(friendships)
-            .where(and(eq(friendships.userLow, userLow), eq(friendships.userHigh, userHigh)))
-            .for("share")
-            .limit(1);
-
-          if (relation?.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
-          if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
-        }
 
         if (messageData.clientMsgId) {
           const [revokedRetry] = await tx
@@ -1249,6 +1235,7 @@ export class MessagePgRepository implements MessageRepository {
         .where(eq(messages.id, messageId))
         .limit(1);
       if (!message) return null;
+      await lockDirectContact(tx, message.conversationId, senderId);
       await lockConversationForWrite(
         tx,
         message.conversationId,
@@ -1718,6 +1705,7 @@ export class MessagePgRepository implements MessageRepository {
     if (!target || target.deletedAt) throw new BusinessError("MESSAGE_NOT_FOUND");
     const { conversationId } = target;
 
+    const directPartnerId = await lockDirectContact(tx, conversationId, userId);
     // Match hide/revoke and group membership lock order. Check visibility in a
     // later statement so it sees any hide that committed while waiting here.
     const conversation = await lockConversationForWrite(
@@ -1738,10 +1726,6 @@ export class MessagePgRepository implements MessageRepository {
     });
     if (!participant) throw new BusinessError("NOT_PARTICIPANT");
 
-    const directPartnerId =
-      conversation.kind === "DIRECT"
-        ? await this.lockDirectReactionFriendship(tx, conversationId, userId)
-        : undefined;
     const [msg] = await tx
       .select({ kind: messages.kind })
       .from(messages)
@@ -1759,35 +1743,5 @@ export class MessagePgRepository implements MessageRepository {
       .limit(1);
     if (!msg) throw new BusinessError("MESSAGE_NOT_FOUND");
     return { conversationId, messageKind: msg.kind, directPartnerId };
-  }
-
-  private async lockDirectReactionFriendship(
-    tx: DbTx,
-    conversationId: string,
-    userId: string,
-  ): Promise<string | undefined> {
-    const [partner] = await tx
-      .select({ id: conversationParticipants.userId })
-      .from(conversationParticipants)
-      .where(
-        and(
-          eq(conversationParticipants.conversationId, conversationId),
-          ne(conversationParticipants.userId, userId),
-          isNull(conversationParticipants.leftAt),
-        ),
-      )
-      .limit(1);
-    if (!partner) return;
-
-    const [userLow, userHigh] = [userId, partner.id].sort();
-    const [relation] = await tx
-      .select({ status: friendships.status })
-      .from(friendships)
-      .where(and(eq(friendships.userLow, userLow), eq(friendships.userHigh, userHigh)))
-      .for("share")
-      .limit(1);
-    if (relation?.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
-    if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
-    return partner.id;
   }
 }

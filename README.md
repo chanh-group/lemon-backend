@@ -200,3 +200,15 @@ export class ExampleService {
 - Media mới: gọi `POST /api/files/presign`, PUT file lên URL được cấp, sau đó `POST /api/stories` với `objectKey`. Có thể dùng `POST /api/files/upload` làm phương án thay thế nếu PUT trực tiếp thất bại. Ảnh tối đa 10 MiB, video tối đa 50 MiB.
 
 Kiểm thử luồng story: `bun run test:e2e -- test/e2e/story-flow.e2e-spec.ts` cần PostgreSQL đã migrate, Redis và JWT secret của môi trường **test**. Test tạo người dùng và quan hệ bạn bè tạm, gọi HTTP với JWT thật, rồi dọn người dùng sau khi chạy. Storage trong test được thay bằng server HTTP in-memory, do đó test này không xác nhận chữ ký S3 hoặc cấu hình CORS của R2/MinIO thật.
+
+### Block/Unblock và cổng media
+
+Triển khai cả BE/UI từ main theo `BLOCK_UNBLOCK_BE_UI_IMPLEMENTATION_PLAN.md` trong repo docs. BE mới dùng bảng `user_blocks` có hướng. Trong cửa sổ maintenance, drain/dừng mọi instance BE/socket/worker cũ, chạy migration rồi `bun run db:backfill:user-blocks`, đối chiếu số row trước khi mở lại. Không chạy BE cũ sau backfill vì BE cũ không đọc bảng chặn mới. Bỏ chặn không phục hồi quan hệ bạn bè.
+
+Cả hai Compose dùng `media-gateway` (Caddy) làm đường signaling duy nhất trên `127.0.0.1:7880`; LiveKit không publish cổng 7880 riêng. Proxy TLS public cho `LIVEKIT_PUBLIC_URL` phải trỏ vào gateway này, không trỏ thẳng LiveKit. RTC TCP/UDP 7881/7882 vẫn do LiveKit phục vụ; cấu hình `NODE_IP` đúng IP mà client có thể truy cập. Local mặc định `LIVEKIT_PUBLIC_URL=ws://localhost:7880`.
+
+`MediaGateway.Caddyfile` kiểm tra mỗi request `/rtc` hoặc `/rtc/*` qua `GET /api/calls/media-admission` trước khi proxy. Endpoint này bỏ qua Lemon access-token guard nhưng bắt buộc LiveKit JWT có chữ ký/hạn hợp lệ, `roomJoin`, room/identity và quyền hiện tại từ DB. Không cache kết quả admission. Direct kiểm tra friendship/block, participant và call còn mở; Group dùng join attempt, membership, state và busy ownership hiện có, không kiểm tra block cá nhân. Endpoint HTTP này không được proxy ngược lại chính gateway.
+
+Sau Block, call Direct chuyển terminal cùng transaction và có jobs `call_cleanup_jobs` với `call_kind=DIRECT` cho DeleteRoom/owner-safe release. Worker có lease/retry và chạy tiếp sau restart; không dùng worker GROUP để nhận các job này. Admission từ chối reconnect dù LiveKit tự chấp nhận token cũ. Các kết nối đã tồn tại được ngắt qua cleanup server; không cam kết mọi hệ thống phân tán ngắt đồng thời tại đúng thời điểm DB commit.
+
+Kiểm chứng trên staging với hai tài khoản: gọi Direct → Block → cả hai ngắt; dùng lại token cũ qua public gateway phải thất bại; bỏ chặn vẫn không được gọi lại cho tới khi kết bạn; Group chung vẫn tham gia bình thường. Xác nhận không có host/port public nào đi thẳng signaling LiveKit để bỏ qua admission. Không ghi query token, token nội dung hoặc Authorization vào log/ảnh kiểm thử.

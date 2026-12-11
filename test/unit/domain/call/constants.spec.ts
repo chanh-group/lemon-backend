@@ -32,6 +32,7 @@ describe("canonical call wire contract", () => {
 
   it("keeps internal reasons separate from command allowlists", () => {
     expect(Object.values(CALL_END_REASON)).toEqual([
+      "CONTACT_UNAVAILABLE",
       "NORMAL",
       "REJECTED",
       "MISSED_TIMEOUT",

@@ -1,3 +1,11 @@
+import { lockDirectContact } from "../friend/policy.pg.js";
+import { lockConversationForWrite } from "../message/write-locks.pg.js";
+import { conversations } from "../conversation/schema.js";
+import {
+  lockDirectCallWrite,
+  lockStaleDirectCallTargets,
+  writeDirectCallMarkers,
+} from "./contact-terminal.pg.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, desc, eq, gte, gt, inArray, lte, lt, or, sql } from "drizzle-orm";
@@ -5,8 +13,6 @@ import { alias } from "drizzle-orm/pg-core";
 import type { DrizzleDb } from "../../configs/database.js";
 import { SystemError } from "../../utils/errors/system.js";
 import { users } from "../user/schema.js";
-import { messages } from "../message/schema.js";
-import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { toCursorPage, type CursorPage } from "../shared.js";
 import {
   CALL_ACTIVE_LOCK_TTL_SECONDS,
@@ -77,22 +83,7 @@ export class CallPgRepository implements CallRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
 
   private async insertCallEvents(tx: DbTx, terminalCalls: Call[]): Promise<void> {
-    if (terminalCalls.length === 0) return;
-    const inserted = await tx
-      .insert(messages)
-      .values(
-        terminalCalls.map((call) => ({
-          conversationId: call.conversationId,
-          senderId: call.callerId,
-          kind: "CALL" as const,
-          callId: call.id,
-          createdAt: call.endedAt ?? call.startedAt,
-        })),
-      )
-      .onConflictDoNothing()
-      .returning({ id: messages.id, conversationId: messages.conversationId });
-
-    await appendCreatedTimelineMessages(tx, inserted);
+    await writeDirectCallMarkers(tx, terminalCalls);
   }
 
   private notHiddenForUser(userId: string) {
@@ -146,18 +137,28 @@ export class CallPgRepository implements CallRepository {
   }
 
   async createCall(input: CreateCallInput): Promise<CallWithUsers> {
-    const [inserted] = await this.db
-      .insert(calls)
-      .values({
-        ...(input.id && { id: input.id }),
-        kind: "DIRECT",
-        conversationId: input.conversationId,
-        callerId: input.callerId,
-        calleeId: input.calleeId,
-        media: input.media,
-        status: input.status ?? CALL_STATUS.INITIATED,
-      })
-      .returning(callColumns);
+    const inserted = await this.db.transaction(async (tx) => {
+      await lockDirectContact(tx, input.conversationId, input.callerId);
+      await lockConversationForWrite(
+        tx,
+        input.conversationId,
+        { id: conversations.id },
+        { mode: "update", activeOnly: true },
+      );
+      const [inserted] = await tx
+        .insert(calls)
+        .values({
+          ...(input.id && { id: input.id }),
+          kind: "DIRECT",
+          conversationId: input.conversationId,
+          callerId: input.callerId,
+          calleeId: input.calleeId,
+          media: input.media,
+          status: input.status ?? CALL_STATUS.INITIATED,
+        })
+        .returning(callColumns);
+      return inserted;
+    });
 
     if (!inserted) {
       throw new SystemError("database", "Failed to insert direct call");
@@ -284,6 +285,7 @@ export class CallPgRepository implements CallRepository {
     updates: UpdateCallStatusInput,
   ): Promise<CallWithUsers | null> {
     const updated = await this.db.transaction(async (tx) => {
+      if (!(await lockDirectCallWrite(tx, callId, updates.status === CALL_STATUS.ACCEPTED))) return;
       const [row] = await tx
         .update(calls)
         .set({
@@ -417,6 +419,8 @@ export class CallPgRepository implements CallRepository {
     const acceptedAt = sql`coalesce(${calls.answeredAt}, ${calls.startedAt})`;
 
     return this.db.transaction(async (tx) => {
+      const targetIds = await lockStaleDirectCallTargets(tx, thresholdDate, activeThreshold);
+      if (!targetIds.length) return [];
       const staleRingingRows = await tx
         .update(calls)
         .set({
@@ -427,6 +431,7 @@ export class CallPgRepository implements CallRepository {
         .where(
           and(
             eq(calls.kind, "DIRECT"),
+            inArray(calls.id, targetIds),
             inArray(calls.status, [CALL_STATUS.INITIATED, CALL_STATUS.RINGING]),
             lt(calls.startedAt, thresholdDate),
           ),
@@ -443,6 +448,7 @@ export class CallPgRepository implements CallRepository {
         .where(
           and(
             eq(calls.kind, "DIRECT"),
+            inArray(calls.id, targetIds),
             eq(calls.status, CALL_STATUS.ACCEPTED),
             lte(acceptedAt, activeThreshold),
           ),

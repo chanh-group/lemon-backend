@@ -330,6 +330,8 @@ export class ChatGateway
       data,
       {
         redis: this.redis,
+        canEmit: () =>
+          this.conversationRepo.canEmitTyping(client.data?.userId as string, data.conversationId),
         pending: this.pendingConnections.get(client),
       },
       true,
@@ -346,6 +348,8 @@ export class ChatGateway
       data,
       {
         redis: this.redis,
+        canEmit: () =>
+          this.conversationRepo.canEmitTyping(client.data?.userId as string, data.conversationId),
         pending: this.pendingConnections.get(client),
       },
       false,

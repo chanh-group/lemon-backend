@@ -334,7 +334,7 @@ describe("user search and projections on PostgreSQL", () => {
     expect(profile.body.data).not.toHaveProperty("authVersion");
     const publicProfile = await get(`/api/users/by-username/${fixtures[0]!.username}`).expect(200);
     expect(Object.keys(publicProfile.body.data).sort()).toEqual(
-      ["id", "username", "fullName", "avatarUrl", "bio"].sort(),
+      ["id", "username", "fullName", "avatarUrl", "bio", "relationship"].sort(),
     );
     const first = await get(`/api/users/search?field=username&q=${bulkPrefix}`).expect(200);
     expect(first.body.items).toHaveLength(20);

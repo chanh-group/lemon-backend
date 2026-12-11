@@ -1,3 +1,6 @@
+import { assertContact } from "../friend/policy.js";
+import { DirectCallAccessPgRepository } from "./access.pg.js";
+import { RelationshipPgRepository } from "../friend/relationship.pg.js";
 import { CALL_STATUS, CALL_END_REASON } from "./constants.js";
 import {
   Inject,
@@ -45,7 +48,12 @@ import { SystemError } from "../../utils/errors/system.js";
 import type { AcceptCallResponse, CallResponse, InitiateCallResponse } from "./dto/response.js";
 import { toCallResponse } from "./dto/mapper.js";
 import { CALL_REPOSITORY, type CallRepository } from "./repository.js";
-import type { CallEndReason, CallRejectReason, LiveKitConnectionDetails } from "./types.js";
+import type {
+  CallWithUsers,
+  CallEndReason,
+  CallRejectReason,
+  LiveKitConnectionDetails,
+} from "./types.js";
 
 @Injectable()
 export class CallService implements OnApplicationShutdown, OnApplicationBootstrap {
@@ -61,10 +69,20 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     @Inject(CACHE_STORE)
     private readonly cache: CacheStore,
     private readonly realtimeService: RealtimeService,
+    private readonly relationships: RelationshipPgRepository,
+    private readonly directAccess: DirectCallAccessPgRepository,
     @Optional()
     private readonly userService?: UserService,
     @Optional() private readonly groupCalls?: GroupCallService,
   ) {}
+
+  private async directResponse(userId: string, call: CallWithUsers) {
+    return (
+      await this.relationships.enrich(userId, [toCallResponse(call)], (row) =>
+        row.callerId === userId ? row.calleeId : row.callerId,
+      )
+    )[0]!;
+  }
 
   async onApplicationBootstrap(): Promise<void> {
     await this.reconcileStaleCalls();
@@ -157,7 +175,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       canPublishData: true,
     });
 
-    const token = await at.toJwt();
+    const token = await this.directAccess.authorizeToken(userId, callId, () => at.toJwt());
     return {
       serverUrl: this.livekitPublicUrl,
       room: callId,
@@ -233,6 +251,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     if (callerId === calleeId) {
       throw new BusinessError("CALL_CANNOT_CALL_SELF");
     }
+    assertContact(await this.relationships.snapshot(callerId, calleeId));
 
     const callId = uuidv7();
 
@@ -329,6 +348,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       }
     }
 
+    await this.directAccess.authorizeToken(callerId, callId, async () => undefined);
     this.realtimeService.emitCallIncoming(calleeId, {
       callId,
       conversationId: dto.conversationId,
@@ -342,7 +362,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     });
     this.realtimeService.emitCallHistoryUpdated(callId, callerId, calleeId);
 
-    return toCallResponse(call);
+    return this.directResponse(callerId, call);
   }
 
   async acceptCall(
@@ -413,6 +433,9 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       this.createLiveKitToken(updated.callerId, callId, callerName),
     ]);
 
+    const response = await this.directResponse(calleeId, updated);
+    await this.directAccess.authorizeToken(calleeId, callId, async () => undefined);
+
     this.realtimeService.joinCall([updated.callerId, updated.calleeId], callId);
     this.realtimeService.emitCallAccepted(callId, {
       callId,
@@ -423,7 +446,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     this.realtimeService.emitCallHistoryUpdated(callId, updated.callerId, updated.calleeId);
 
     return {
-      ...toCallResponse(updated),
+      ...response,
       livekit: livekitCallee,
     };
   }
@@ -465,7 +488,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         }),
     ]);
 
-    return toCallResponse(updated);
+    return this.directResponse(calleeId, updated);
   }
 
   async cancelCall(callerId: string, callId: string): Promise<CallResponse> {
@@ -500,7 +523,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         }),
     ]);
 
-    return toCallResponse(updated);
+    return this.directResponse(callerId, updated);
   }
 
   async endCall(userId: string, callId: string, reason?: CallEndReason): Promise<CallResponse> {
@@ -541,7 +564,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
     // Call is already in a terminal state — return snapshot without re-emitting events
     if (!updated) {
-      return toCallResponse((await this.callRepo.findById(callId)) ?? call);
+      return this.directResponse(userId, (await this.callRepo.findById(callId)) ?? call);
     }
 
     await this.finalizeCall(callId, updated.conversationId, updated.callerId, updated.calleeId, [
@@ -560,7 +583,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
         }),
     ]);
 
-    return toCallResponse(updated);
+    return this.directResponse(userId, updated);
   }
 
   /** Shared teardown after a terminal call status is written. */
@@ -819,7 +842,11 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
 
   async getActiveCall(userId: string): Promise<CallResponse | null> {
     const call = await this.callRepo.findActiveCallForUser(userId);
-    return call ? toCallResponse(call) : this.groupCalls ? this.groupCalls.active(userId) : null;
+    return call
+      ? this.directResponse(userId, call)
+      : this.groupCalls
+        ? this.groupCalls.active(userId)
+        : null;
   }
 
   async getCallById(userId: string, callId: string): Promise<CallResponse> {
@@ -833,7 +860,7 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     }
     if (await this.callRepo.isHiddenForUser(callId, userId))
       throw new BusinessError("CALL_NOT_FOUND");
-    return toCallResponse(call);
+    return this.directResponse(userId, call);
   }
 
   async hideCallHistory(userId: string, callId: string, socketId?: string): Promise<void> {
@@ -871,8 +898,20 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     },
   ): Promise<CursorPage<CallResponse>> {
     const limit = options.limit ?? DEFAULT_CALL_PAGE_SIZE;
-    if (this.groupCalls)
-      return this.groupCalls.list(userId, limit, options.cursor, options.conversationId);
+    if (this.groupCalls) {
+      const page = await this.groupCalls.list(
+        userId,
+        limit,
+        options.cursor,
+        options.conversationId,
+      );
+      return {
+        ...page,
+        items: await this.relationships.enrich(userId, page.items, (row) =>
+          row.calleeId ? (row.callerId === userId ? row.calleeId : row.callerId) : undefined,
+        ),
+      };
+    }
     if (options.conversationId) {
       const conv = await this.convRepo.findById(options.conversationId, userId);
       if (!conv) {
@@ -886,14 +925,18 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
       );
       return {
         ...page,
-        items: page.items.map(toCallResponse),
+        items: await this.relationships.enrich(userId, page.items.map(toCallResponse), (row) =>
+          row.callerId === userId ? row.calleeId : row.callerId,
+        ),
       };
     }
 
     const page = await this.callRepo.findCallsByUser(userId, limit, options.cursor);
     return {
       ...page,
-      items: page.items.map(toCallResponse),
+      items: await this.relationships.enrich(userId, page.items.map(toCallResponse), (row) =>
+        row.callerId === userId ? row.calleeId : row.callerId,
+      ),
     };
   }
 
@@ -933,8 +976,13 @@ export class CallService implements OnApplicationShutdown, OnApplicationBootstra
     ]);
     return {
       ...group,
-      activeCall: direct ? toCallResponse(direct) : group.activeCall,
-      calls: [...group.calls, ...known.map(toCallResponse)],
+      activeCall: direct ? await this.directResponse(userId, direct) : group.activeCall,
+      calls: [
+        ...group.calls,
+        ...(await this.relationships.enrich(userId, known.map(toCallResponse), (row) =>
+          row.callerId === userId ? row.calleeId : row.callerId,
+        )),
+      ],
       unavailableCallIds: group.unavailableCallIds.filter(
         (id) => !known.some((call) => call.id === id),
       ),
