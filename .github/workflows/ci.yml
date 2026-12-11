@@ -165,22 +165,12 @@ jobs:
             "${compose[@]}" exec -T db pg_restore --list < "$backup_file" > /dev/null
             echo "Database backup created and verified: $backup_file"
 
-            api_stopped=0
-            backfill_started=0
-            restart_api_if_safe() {
-              local exit_code=$?
-              if [ "$exit_code" -ne 0 ] && [ "$api_stopped" -eq 1 ] && [ "$backfill_started" -eq 0 ]; then
-                echo "Migration failed before backfill; restarting the old API" >&2
-                "${compose[@]}" start api || true
-              fi
-              return "$exit_code"
-            }
-            trap restart_api_if_safe EXIT
-
             "${compose[@]}" stop api
-            api_stopped=1
-            "${compose[@]}" run --rm --no-deps migrate
-            backfill_started=1
+            if ! "${compose[@]}" run --rm --no-deps migrate; then
+              echo "Migration failed before backfill; restarting the old API" >&2
+              "${compose[@]}" start api || true
+              exit 1
+            fi
             "${compose[@]}" run --rm --no-deps api bun run db:backfill:user-blocks
 
             remaining_blocked=$("${compose[@]}" exec -T db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
@@ -192,20 +182,22 @@ jobs:
               exit 1
             fi
 
-            api_stopped=0
-            trap - EXIT
           fi
 
+          echo "Starting production Compose services"
           "${compose[@]}" up -d --build
+          "${compose[@]}" up -d --force-recreate caddy media-gateway
 
           for attempt in $(seq 1 30); do
-            if curl -fsS --max-time 5 https://api.lnguienl.online/api/health/ready; then
+            if "${compose[@]}" ps --status running --services | grep -qx api && \
+              "${compose[@]}" ps --status running --services | grep -qx media-gateway && \
+              curl -fsS --max-time 5 https://api.lnguienl.online/api/health/ready; then
               exit 0
             fi
             sleep 2
           done
 
-          docker compose -p lemoncore -f docker-compose.prod.yml logs --tail=100 api caddy >&2
+          "${compose[@]}" logs --tail=100 api caddy media-gateway >&2
           exit 1
           REMOTE
 
