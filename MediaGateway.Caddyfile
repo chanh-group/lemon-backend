@@ -1,0 +1,36 @@
+{
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace access_token REDACTED
+					replace join_request REDACTED
+				}
+				request>headers>Authorization delete
+			}
+		}
+	}
+}
+
+# Public TLS must proxy to this service, never directly to LiveKit signaling.
+:8080 {
+	@signaling path /rtc /rtc/*
+	handle @signaling {
+		route {
+			# Keep bearer credentials out of forwarded/logged request URIs.
+			@queryToken query access_token=*
+			request_header @queryToken Authorization "Bearer {query.access_token}"
+			uri query -access_token
+			forward_auth api:3000 {
+				uri /api/calls/media-admission
+				header_up -Connection
+				header_up -Upgrade
+			}
+			reverse_proxy livekit:7880
+		}
+	}
+	handle {
+		respond 404
+	}
+}

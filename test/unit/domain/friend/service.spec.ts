@@ -1,3 +1,6 @@
+import { relationshipSnapshot } from "../../../../src/domain/friend/policy.js";
+import type { RelationshipPgRepository } from "../../../../src/domain/friend/relationship.pg.js";
+import { relationshipRepositoryFixture } from "./fixtures.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FriendService } from "../../../../src/domain/friend/service.js";
 
@@ -11,7 +14,6 @@ describe("FriendService", () => {
     deleteIncomingRequest: ReturnType<typeof vi.fn>;
     deleteOutgoingRequest: ReturnType<typeof vi.fn>;
     deleteAcceptedPair: ReturnType<typeof vi.fn>;
-    blockPair: ReturnType<typeof vi.fn>;
   };
   let userRepo: {
     findIdentityById: ReturnType<typeof vi.fn>;
@@ -19,8 +21,10 @@ describe("FriendService", () => {
   };
   let cache: { invalidateFeedsBestEffort: ReturnType<typeof vi.fn> };
   let service: FriendService;
+  let relationships: RelationshipPgRepository;
 
   beforeEach(() => {
+    relationships = relationshipRepositoryFixture();
     friendRepo = {
       findByPair: vi.fn().mockResolvedValue(null),
       createRequest: vi.fn().mockResolvedValue({
@@ -31,7 +35,6 @@ describe("FriendService", () => {
       deleteIncomingRequest: vi.fn(),
       deleteOutgoingRequest: vi.fn(),
       deleteAcceptedPair: vi.fn(),
-      blockPair: vi.fn(),
     };
     userRepo = {
       findSummaryById: vi.fn(),
@@ -46,8 +49,9 @@ describe("FriendService", () => {
     service = new FriendService(
       friendRepo as never,
       userRepo as never,
-      { emitFriendRequestReceived: vi.fn() } as never,
+      { emitRelationshipUpdated: vi.fn(), emitFriendRequestReceived: vi.fn() } as never,
       cache as never,
+      relationships,
     );
   });
 
@@ -64,8 +68,9 @@ describe("FriendService", () => {
     service = new FriendService(
       friendRepo as never,
       userRepo as never,
-      { emitFriendRequestReceived } as never,
+      { emitRelationshipUpdated: vi.fn(), emitFriendRequestReceived } as never,
       cache as never,
+      relationships,
     );
 
     await service.sendRequest(userId, otherId);
@@ -85,8 +90,9 @@ describe("FriendService", () => {
     service = new FriendService(
       friendRepo as never,
       userRepo as never,
-      { emitFriendRequestReceived } as never,
+      { emitRelationshipUpdated: vi.fn(), emitFriendRequestReceived } as never,
       cache as never,
+      relationships,
     );
 
     await expect(service.sendRequest(userId, otherId)).rejects.toMatchObject({
@@ -103,7 +109,7 @@ describe("FriendService", () => {
     });
 
     await expect(service.sendRequest(userId, otherId)).rejects.toMatchObject({
-      code: "USER_BLOCKED",
+      code: "CONTACT_UNAVAILABLE",
     });
     expect(friendRepo.createRequest).toHaveBeenCalledWith(userId, otherId);
     expect(friendRepo.findByPair).not.toHaveBeenCalled();
@@ -122,7 +128,9 @@ describe("FriendService", () => {
   });
 
   it("does not allow chat until friendship is accepted", async () => {
-    friendRepo.findByPair.mockResolvedValue({ status: "PENDING" });
+    vi.mocked(relationships).snapshot.mockResolvedValue(
+      relationshipSnapshot(userId, { userId: otherId, available: true, blockedByPeer: false }),
+    );
 
     await expect(service.assertCanChat(userId, otherId)).rejects.toMatchObject({
       code: "FRIENDSHIP_REQUIRED",
@@ -130,10 +138,12 @@ describe("FriendService", () => {
   });
 
   it("rejects chat immediately when either user is blocked", async () => {
-    friendRepo.findByPair.mockResolvedValue({ status: "BLOCKED" });
+    vi.mocked(relationships).snapshot.mockResolvedValue(
+      relationshipSnapshot(userId, { userId: otherId, available: true, blockedByPeer: true }),
+    );
 
     await expect(service.assertCanChat(userId, otherId)).rejects.toMatchObject({
-      code: "USER_BLOCKED",
+      code: "CONTACT_UNAVAILABLE",
     });
   });
 
@@ -161,8 +171,14 @@ describe("FriendService", () => {
     service = new FriendService(
       friendRepo as never,
       userRepo as never,
-      { emitFriendRequestReceived: vi.fn(), joinConversation, emitFriendRequestAccepted } as never,
+      {
+        emitRelationshipUpdated: vi.fn(),
+        emitFriendRequestReceived: vi.fn(),
+        joinConversation,
+        emitFriendRequestAccepted,
+      } as never,
       cache as never,
+      relationships,
     );
 
     await expect(service.acceptRequest("request-id", otherId)).resolves.toBe(conversation);
@@ -181,12 +197,6 @@ describe("FriendService", () => {
       code: "FRIEND_REQUEST_NOT_FOUND",
     });
     expect(cache.invalidateFeedsBestEffort).not.toHaveBeenCalled();
-  });
-
-  it("records a block even when no friendship row exists yet", async () => {
-    await service.blockUser(userId, otherId);
-
-    expect(friendRepo.blockPair).toHaveBeenCalledWith(userId, otherId);
   });
 
   describe("removeFriend", () => {
@@ -210,8 +220,13 @@ describe("FriendService", () => {
       service = new FriendService(
         friendRepo as never,
         userRepo as never,
-        { emitFriendRequestReceived: vi.fn(), emitFriendRemoved } as never,
+        {
+          emitRelationshipUpdated: vi.fn(),
+          emitFriendRequestReceived: vi.fn(),
+          emitFriendRemoved,
+        } as never,
         cache as never,
+        relationships,
       );
 
       await service.removeFriend(userId, otherId);
@@ -240,8 +255,13 @@ describe("FriendService", () => {
       service = new FriendService(
         friendRepo as never,
         userRepo as never,
-        { emitFriendRequestReceived: vi.fn(), emitFriendRequestDeclined } as never,
+        {
+          emitRelationshipUpdated: vi.fn(),
+          emitFriendRequestReceived: vi.fn(),
+          emitFriendRequestDeclined,
+        } as never,
         cache as never,
+        relationships,
       );
 
       await service.declineRequest("request-id", userId);
@@ -272,8 +292,13 @@ describe("FriendService", () => {
       service = new FriendService(
         friendRepo as never,
         userRepo as never,
-        { emitFriendRequestReceived: vi.fn(), emitFriendRequestCancelled } as never,
+        {
+          emitRelationshipUpdated: vi.fn(),
+          emitFriendRequestReceived: vi.fn(),
+          emitFriendRequestCancelled,
+        } as never,
         cache as never,
+        relationships,
       );
 
       await service.cancelRequest("request-id", userId);

@@ -7,13 +7,16 @@ import { Logger } from "@nestjs/common";
 import type { Redis } from "ioredis";
 import type { Socket } from "socket.io";
 import { typingKey } from "../../utils/cache/keys.js";
-import { REALTIME_EVENTS, TYPING_KEY_VALUE } from "./constants.js";
+import { REALTIME_EVENTS, TYPING_KEY_VALUE, TYPING_POLICY_INTERVAL_MS } from "./constants.js";
 import { convRoom } from "./rooms.js";
+
+const lastChecks = new WeakMap<Socket, Map<string, number>>();
 
 const logger = new Logger("ChatGateway");
 
 export interface TypingDeps {
   redis: Redis | null;
+  canEmit: () => Promise<boolean>;
   /** Pending connection initialization — the handler must wait for it, like every other. */
   pending?: Promise<void>;
 }
@@ -34,6 +37,20 @@ export async function handleTypingEvent(
   // leaveConversation on removal. Checking it locally avoids a DB round trip
   // on every keystroke — typing events are high-frequency by nature.
   if (!client.rooms.has(room)) return;
+
+  {
+    const checked = lastChecks.get(client) ?? new Map<string, number>();
+    lastChecks.set(client, checked);
+    const now = Date.now();
+    const previous = checked.get(room);
+    if (isTyping && previous !== undefined && now - previous < TYPING_POLICY_INTERVAL_MS) return;
+    checked.set(room, now);
+    try {
+      if (!(await deps.canEmit())) return;
+    } catch {
+      return;
+    }
+  }
 
   // Cache typing indicator in Redis; fire-and-forget so keystroke events
   // never wait on Redis before the room broadcast.

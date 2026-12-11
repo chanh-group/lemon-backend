@@ -24,6 +24,7 @@
     "db:backfill:revocation-boundaries": "bun scripts/backfill-revocation-boundaries.ts",
     "db:backfill:shared-message-objects": "bun scripts/backfill-shared-message-objects.ts",
     "db:backfill:revoked-messages": "bun scripts/backfill-revoked-messages.ts",
+    "db:backfill:user-blocks": "bun scripts/backfill-user-blocks.ts",
     "db:studio": "drizzle-kit studio",
     "test": "vitest run",
     "test:watch": "vitest",

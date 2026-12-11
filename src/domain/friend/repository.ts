@@ -67,7 +67,6 @@ export interface FriendRepository {
     requesterId: string,
   ): Promise<CancelledFriendRequest | null>;
   deleteAcceptedPair(userAId: string, userBId: string): Promise<boolean>;
-  blockPair(blockerId: string, targetId: string): Promise<void>;
 }
 
 export const FRIEND_REPOSITORY = Symbol("FRIEND_REPOSITORY");

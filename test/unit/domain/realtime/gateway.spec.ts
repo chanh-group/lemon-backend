@@ -115,6 +115,7 @@ describe("ChatGateway", () => {
       {
         getActiveConversationIds: activeConversationIdsMock,
         isParticipant: isParticipantMock,
+        canEmitTyping: vi.fn().mockResolvedValue(true),
         getParticipantUserIds: getParticipantUserIdsMock,
       } as unknown as import("../../../../src/domain/conversation/pg.js").ConversationPgRepository,
       {
@@ -1080,7 +1081,7 @@ describe("ChatGateway", () => {
 
   describe("typing:start and typing:stop", () => {
     it.each(["start", "stop"] as const)(
-      "broadcasts %s once to the conversation room without any DB lookup",
+      "broadcasts %s once to the conversation room after the contact-policy check",
       async (event) => {
         const { client, toMock, roomEmitMock } = createMockSocket({});
         client.data = { userId: mockUserId };

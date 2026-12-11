@@ -1,3 +1,4 @@
+import { RelationshipPgRepository } from "./relationship.pg.js";
 import { Inject, Injectable } from "@nestjs/common";
 import { CACHE_STORE, type CacheStoreExt } from "../../utils/cache/store.js";
 import { noteFeedKey, storyFeedKey } from "../../utils/cache/keys.js";
@@ -5,6 +6,7 @@ import { BusinessError } from "../../utils/errors/business.js";
 import { USER_REPOSITORY, type UserRepository } from "../user/repository.js";
 import { RealtimeService } from "../realtime/service.js";
 import { FRIEND_REPOSITORY, type FriendRepository } from "./repository.js";
+import { assertContact } from "./policy.js";
 import type { ConversationResponse } from "../conversation/dto/response.js";
 
 @Injectable()
@@ -14,6 +16,7 @@ export class FriendService {
     @Inject(USER_REPOSITORY) private readonly userRepo: UserRepository,
     private readonly realtimeService: RealtimeService,
     @Inject(CACHE_STORE) private readonly cache: CacheStoreExt,
+    private readonly relationships: RelationshipPgRepository,
   ) {}
 
   async sendRequest(requesterId: string, addresseeId: string): Promise<void> {
@@ -33,12 +36,13 @@ export class FriendService {
 
     const result = await this.friendRepo.createRequest(requesterId, addresseeId);
     const request = result.friendship;
-    if (request.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
+    if (request.status === "BLOCKED") throw new BusinessError("CONTACT_UNAVAILABLE");
     if (request.status === "ACCEPTED") throw new BusinessError("ALREADY_FRIENDS");
     if (!result.created || request.requesterId !== requesterId) {
       throw new BusinessError("FRIEND_REQUEST_EXISTS");
     }
 
+    this.realtimeService.emitRelationshipUpdated(requesterId, addresseeId);
     this.realtimeService.emitFriendRequestReceived(addresseeId, {
       id: request.id,
       user: {
@@ -49,17 +53,32 @@ export class FriendService {
     });
   }
 
-  listRequestsPage(
+  async listRequestsPage(
     userId: string,
     incomingCursor: string | undefined,
     outgoingCursor: string | undefined,
     limit: number,
   ) {
-    return this.friendRepo.listRequestsPage(userId, incomingCursor, outgoingCursor, limit);
+    const page = await this.friendRepo.listRequestsPage(
+      userId,
+      incomingCursor,
+      outgoingCursor,
+      limit,
+    );
+    const enriched = await this.relationships.enrich(
+      userId,
+      [...page.incoming.items, ...page.outgoing.items],
+      (row) => row.user.id,
+    );
+    return {
+      incoming: { ...page.incoming, items: enriched.slice(0, page.incoming.items.length) },
+      outgoing: { ...page.outgoing, items: enriched.slice(page.incoming.items.length) },
+    };
   }
 
-  listFriendsPage(userId: string, cursor: string | undefined, limit: number) {
-    return this.friendRepo.listFriendsPage(userId, cursor, limit);
+  async listFriendsPage(userId: string, cursor: string | undefined, limit: number) {
+    const page = await this.friendRepo.listFriendsPage(userId, cursor, limit);
+    return { ...page, items: await this.relationships.enrich(userId, page.items, (row) => row.id) };
   }
 
   findAcceptedFriendIds(userId: string, candidates: string[]) {
@@ -76,11 +95,14 @@ export class FriendService {
       accepted.conversation.id,
     );
     await this.invalidateSocialFeeds(accepted.requesterId, accepted.addresseeId);
+    this.realtimeService.emitRelationshipUpdated(userId, accepted.requesterId);
     this.realtimeService.emitFriendRequestAccepted(accepted.requesterId, {
       requestId: accepted.id,
       addresseeId: accepted.addresseeId,
     });
-    return accepted.conversation;
+    return (
+      await this.relationships.enrich(userId, [accepted.conversation], (row) => row.partner?.id)
+    )[0]!;
   }
 
   async declineRequest(requestId: string, userId: string): Promise<void> {
@@ -88,6 +110,7 @@ export class FriendService {
     if (!deleted) {
       throw new BusinessError("FRIEND_REQUEST_NOT_FOUND");
     }
+    this.realtimeService.emitRelationshipUpdated(userId, deleted.requesterId);
     this.realtimeService.emitFriendRequestDeclined(deleted.requesterId, {
       requestId: deleted.id,
       addresseeId: userId,
@@ -99,6 +122,7 @@ export class FriendService {
     if (!deleted) {
       throw new BusinessError("FRIEND_REQUEST_NOT_FOUND");
     }
+    this.realtimeService.emitRelationshipUpdated(userId, deleted.addresseeId);
     this.realtimeService.emitFriendRequestCancelled(deleted.addresseeId, {
       requestId: deleted.id,
       requesterId: userId,
@@ -112,15 +136,7 @@ export class FriendService {
     }
     await this.invalidateSocialFeeds(userId, friendId);
     this.realtimeService.emitFriendRemoved(userId, friendId);
-  }
-
-  async blockUser(blockerId: string, targetId: string): Promise<void> {
-    if (blockerId === targetId) throw new BusinessError("BAD_REQUEST");
-    if (!(await this.userRepo.findIdentityById(targetId))) {
-      throw new BusinessError("USER_NOT_FOUND");
-    }
-    await this.friendRepo.blockPair(blockerId, targetId);
-    await this.invalidateSocialFeeds(blockerId, targetId);
+    this.realtimeService.emitRelationshipUpdated(userId, friendId);
   }
 
   private async invalidateSocialFeeds(userAId: string, userBId: string): Promise<void> {
@@ -134,8 +150,6 @@ export class FriendService {
   }
 
   async assertCanChat(userId: string, targetId: string): Promise<void> {
-    const relation = await this.friendRepo.findByPair(userId, targetId);
-    if (relation?.status === "BLOCKED") throw new BusinessError("USER_BLOCKED");
-    if (relation?.status !== "ACCEPTED") throw new BusinessError("FRIENDSHIP_REQUIRED");
+    assertContact(await this.relationships.snapshot(userId, targetId));
   }
 }

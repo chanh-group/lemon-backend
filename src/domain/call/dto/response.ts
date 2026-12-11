@@ -1,8 +1,10 @@
+import type { RelationshipSnapshot } from "../../friend/policy.js";
 import { z } from "zod";
 import type { CallMedia, CallParticipant, CallStatus, LiveKitConnectionDetails } from "../types.js";
 import { callParticipantStateEnum } from "../schema.js";
 
 export interface DirectCallResponse {
+  relationship?: RelationshipSnapshot;
   id: string;
   conversationId: string;
   callerId: string;

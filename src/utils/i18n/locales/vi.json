@@ -87,6 +87,7 @@
   "FRIEND_REQUEST_EXISTS": "Lời mời kết bạn đang chờ xử lý",
   "ALREADY_FRIENDS": "Hai bạn đã là bạn bè",
   "FRIENDSHIP_REQUIRED": "Bạn chỉ có thể nhắn tin sau khi lời mời kết bạn được chấp nhận",
+  "CONTACT_UNAVAILABLE": "Không thể liên hệ với tài khoản này.",
   "USER_BLOCKED": "Không thể nhắn tin vì một trong hai người đã chặn người kia",
   "FRIEND_REQUEST_SENT": "Đã gửi lời mời kết bạn",
   "FRIEND_REQUEST_ACCEPTED": "Đã chấp nhận lời mời kết bạn",

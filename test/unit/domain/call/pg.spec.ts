@@ -1,3 +1,14 @@
+vi.mock("../../../../src/domain/friend/policy.pg.js", () => ({
+  lockDirectContact: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock("../../../../src/domain/message/write-locks.pg.js", () => ({
+  lockConversationForWrite: vi.fn().mockResolvedValue({ id: "conversation" }),
+}));
+vi.mock("../../../../src/domain/call/contact-terminal.pg.js", async (load) => ({
+  ...(await load<typeof import("../../../../src/domain/call/contact-terminal.pg.js")>()),
+  lockDirectCallWrite: vi.fn().mockResolvedValue({}),
+  lockStaleDirectCallTargets: vi.fn().mockResolvedValue(["0193a2b1-0000-7000-8000-000000000020"]),
+}));
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";

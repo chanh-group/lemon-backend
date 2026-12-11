@@ -1,3 +1,7 @@
+import { DirectCallCleanupService } from "./direct-cleanup.js";
+import { DirectCallCleanupPgRepository } from "./direct-cleanup.pg.js";
+import { MediaAdmissionController, MediaAdmissionService } from "./admission.js";
+import { DirectCallAccessPgRepository } from "./access.pg.js";
 import { Global, Module } from "@nestjs/common";
 import { RateLimitModule } from "../../middleware/ratelimit.module.js";
 import { ConversationModule } from "../conversation/module.js";
@@ -20,13 +24,18 @@ import { CallService } from "./service.js";
 @Global()
 @Module({
   imports: [RealtimeModule, ConversationModule, UserModule, RateLimitModule],
-  controllers: [CallController],
+  controllers: [MediaAdmissionController, CallController],
   providers: [
     {
       provide: CALL_REPOSITORY,
       useClass: CallPgRepository,
     },
     CallService,
+    DirectCallAccessPgRepository,
+    DirectCallCleanupPgRepository,
+    DirectCallCleanupService,
+    MediaAdmissionService,
+    CallPgRepository,
     GroupCallService,
     LiveKitMediaService,
     { provide: GROUP_CALL_REPOSITORY, useClass: GroupCallPgRepository },
@@ -38,6 +47,7 @@ import { CallService } from "./service.js";
     },
   ],
   exports: [
+    DirectCallCleanupService,
     CALL_REPOSITORY,
     CallService,
     CALL_DISCONNECT_HANDLER,
