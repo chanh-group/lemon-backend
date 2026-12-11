@@ -108,6 +108,24 @@ describe.skipIf(!url)("Block/Unblock on PostgreSQL", () => {
     expect(await friends.findByPair(actor, peer)).toBeNull();
   });
 
+  it("normalizes UUID casing so mixed-case ids and expectedBlockId stay consistent", async () => {
+    const { actor, peer } = await fixture();
+    // Blocking with an uppercase peer id must still drop the friendship.
+    const blocked = await relationships.block(actor, peer.toUpperCase());
+    expect(blocked.changed).toBe(true);
+    expect(blocked.relationship.state).toBe("BLOCKED_BY_ME");
+    // Mixed-case ids and an uppercase expectedBlockId must not false-CONFLICT,
+    // and the removed friendship must not be resurrected by the unblock.
+    const unblocked = await relationships.unblock(
+      actor.toUpperCase(),
+      peer.toLowerCase(),
+      blocked.relationship.ownBlockId!.toUpperCase(),
+    );
+    expect(unblocked.changed).toBe(true);
+    expect((await relationships.snapshot(actor, peer)).state).toBe("NONE");
+    expect(await friends.findByPair(actor, peer)).toBeNull();
+  });
+
   it("blocks Direct send/edit/react while retaining history, own revoke and common-group writes", async () => {
     const { actor, peer, direct, group } = await fixture();
     const old = await messages.createMessageWithConversationUpdate({

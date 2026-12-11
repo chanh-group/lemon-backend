@@ -1,4 +1,5 @@
 import { relationshipRepositoryFixture } from "../friend/fixtures.js";
+import { relationshipSnapshot } from "../../../../src/domain/friend/policy.js";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Logger } from "@nestjs/common";
 import { ConversationService } from "../../../../src/domain/conversation/service.js";
@@ -15,6 +16,7 @@ import { BusinessError } from "../../../../src/utils/errors/business.js";
 
 describe("ConversationService", () => {
   let service: ConversationService;
+  let relationships: ReturnType<typeof relationshipRepositoryFixture>;
 
   let findDirectByParticipantsMock: Mock;
   let createDirectConversationMock: Mock;
@@ -158,12 +160,13 @@ describe("ConversationService", () => {
       set: redisSetMock,
     } as unknown as Redis;
 
+    relationships = relationshipRepositoryFixture();
     service = new ConversationService(
       mockConvRepo,
       mockUserRepo,
       mockFriendService,
       mockRealtimeService,
-      relationshipRepositoryFixture(),
+      relationships,
       mockRedis,
     );
   });
@@ -752,7 +755,29 @@ describe("ConversationService", () => {
       expect(emitReadUpdatedMock).toHaveBeenCalledWith(
         convId,
         expect.objectContaining({ userId: userA, lastReadMessageId: "msg-123" }),
-        undefined,
+        [userA, userB],
+      );
+    });
+
+    it("still syncs the reader's own devices when the peer is blocked", async () => {
+      (relationships.snapshot as Mock).mockResolvedValue(
+        relationshipSnapshot(userA, {
+          userId: userB,
+          available: true,
+          ownBlockId: "blk-1",
+          blockedByPeer: false,
+        }),
+      );
+      existsByIdMock.mockResolvedValue(true);
+      findByIdMock.mockResolvedValue({ ...mockConvWithPartner });
+
+      await service.markAsRead(convId, userA, "msg-123");
+
+      // Blocked peer is excluded from the receipt, but the reader's own devices still sync.
+      expect(emitReadUpdatedMock).toHaveBeenCalledWith(
+        convId,
+        expect.objectContaining({ userId: userA, lastReadMessageId: "msg-123" }),
+        [userA],
       );
     });
 

@@ -56,7 +56,7 @@ export async function readRelationships(
   const byId = new Map(rows.map((row) => [row.id, row]));
   return new Map(
     ids.map((id) => {
-      const row = byId.get(id);
+      const row = byId.get(id.toLowerCase());
       return [
         id,
         relationshipSnapshot(actorId, {

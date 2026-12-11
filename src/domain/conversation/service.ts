@@ -713,15 +713,20 @@ export class ConversationService {
 
     await this.convRepo.updateLastRead(conversationId, userId, lastReadMessageId);
 
+    let recipientUserIds: string[] | undefined;
     if (conversation.kind === "DIRECT" && conversation.partner) {
       const snapshot = await this.relationships.snapshot(userId, conversation.partner.id);
-      if (!snapshot.permissions.sendReadReceipt) return;
+      // Always sync the reader's own devices; only the peer is gated by the receipt
+      // permission so a blocked contact never receives a read receipt.
+      recipientUserIds = snapshot.permissions.sendReadReceipt
+        ? [userId, conversation.partner.id]
+        : [userId];
+    } else if (conversation.kind === "GROUP") {
+      recipientUserIds = await this.convRepo.getMessageRecipientUserIds(
+        conversationId,
+        lastReadMessageId,
+      );
     }
-    // Broadcast to room
-    const recipientUserIds =
-      conversation.kind === "GROUP"
-        ? await this.convRepo.getMessageRecipientUserIds(conversationId, lastReadMessageId)
-        : undefined;
     this.realtimeService.emitReadUpdated(
       conversationId,
       { userId, lastReadMessageId, readAt: new Date() },

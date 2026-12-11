@@ -109,7 +109,8 @@ export class RelationshipPgRepository {
         .from(userBlocks)
         .where(and(eq(userBlocks.blockerId, actorId), eq(userBlocks.blockedId, peerId)))
         .limit(1);
-      if (existing && existing.id !== expectedBlockId) throw new BusinessError("CONFLICT");
+      if (existing && existing.id !== expectedBlockId.toLowerCase())
+        throw new BusinessError("CONFLICT");
       const removed = await tx
         .delete(userBlocks)
         .where(

@@ -17,7 +17,11 @@ export function isUuid(value: string): boolean {
 
 /** Stable ordering for a pair stored as two columns or a compound key. */
 export function canonicalPair(userAId: string, userBId: string): [string, string] {
-  return userAId < userBId ? [userAId, userBId] : [userBId, userAId];
+  // UUIDs are case-insensitive; normalize before ordering so the same pair always
+  // maps to the same (low, high) regardless of the casing the request supplied.
+  const a = userAId.toLowerCase();
+  const b = userBId.toLowerCase();
+  return a < b ? [a, b] : [b, a];
 }
 
 export interface CursorPage<T> {
