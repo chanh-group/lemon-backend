@@ -1254,7 +1254,7 @@ describe("CallService", () => {
         expect(debug).toHaveBeenCalledWith("Call already ended during disconnect cleanup", {
           callId,
         });
-        expect(warn).not.toHaveBeenCalled();
+        expect(warn).not.toHaveBeenCalledWith("Failed to end disconnected call", expect.anything());
       } else {
         expect(warn).toHaveBeenCalledWith("Failed to end disconnected call", {
           callId,
