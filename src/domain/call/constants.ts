@@ -28,6 +28,13 @@ export const CALL_STATUS = {
   FAILED: "FAILED",
 } as const;
 
+/** Call statuses considered live/in-progress (mirror of the terminal set in call/pg.ts). */
+export const ACTIVE_CALL_STATUSES = [
+  CALL_STATUS.INITIATED,
+  CALL_STATUS.RINGING,
+  CALL_STATUS.ACCEPTED,
+] as const;
+
 export const CALL_END_REASON = {
   CONTACT_UNAVAILABLE: "CONTACT_UNAVAILABLE",
   NORMAL: "NORMAL",

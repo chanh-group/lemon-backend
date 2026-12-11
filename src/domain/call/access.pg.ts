@@ -4,6 +4,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { DrizzleDb } from "../../configs/database.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { assertContactInTransaction, lockContactPair } from "../friend/policy.pg.js";
+import { ACTIVE_CALL_STATUSES } from "./constants.js";
 import { conversations, conversationParticipants } from "../conversation/schema.js";
 import { lockConversationForWrite } from "../message/write-locks.pg.js";
 import { calls } from "./schema.js";
@@ -51,9 +52,7 @@ export class DirectCallAccessPgRepository {
       const [active] = await tx
         .select({ id: calls.id })
         .from(calls)
-        .where(
-          and(eq(calls.id, callId), inArray(calls.status, ["INITIATED", "RINGING", "ACCEPTED"])),
-        )
+        .where(and(eq(calls.id, callId), inArray(calls.status, ACTIVE_CALL_STATUSES)))
         .for("share")
         .limit(1);
       if (!active) throw new BusinessError("CALL_INVALID_STATE");

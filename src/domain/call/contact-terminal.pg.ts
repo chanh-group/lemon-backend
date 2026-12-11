@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { calls, callCleanupJobs, type Call } from "./schema.js";
+import { ACTIVE_CALL_STATUSES } from "./constants.js";
 import { messages } from "../message/schema.js";
 import { appendCreatedTimelineMessages } from "../message/sync.pg.js";
 import { lockConversationForWrite } from "../message/write-locks.pg.js";
@@ -44,7 +45,7 @@ export async function terminateBlockedDirectCalls(
     .where(
       and(
         eq(calls.kind, "DIRECT"),
-        inArray(calls.status, ["INITIATED", "RINGING", "ACCEPTED"]),
+        inArray(calls.status, ACTIVE_CALL_STATUSES),
         or(
           and(eq(calls.callerId, actorId), eq(calls.calleeId, peerId)),
           and(eq(calls.callerId, peerId), eq(calls.calleeId, actorId)),
@@ -71,7 +72,7 @@ export async function terminateBlockedDirectCalls(
         and(
           eq(calls.id, target.id),
           eq(calls.kind, "DIRECT"),
-          inArray(calls.status, ["INITIATED", "RINGING", "ACCEPTED"]),
+          inArray(calls.status, ACTIVE_CALL_STATUSES),
         ),
       )
       .returning();

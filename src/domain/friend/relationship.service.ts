@@ -52,7 +52,12 @@ export class RelationshipService {
 
   async unblock(actorId: string, peerId: string, expectedBlockId: string) {
     const result = await this.repo.unblock(actorId, peerId, expectedBlockId);
-    if (result.changed) this.realtime.emitRelationshipUpdated(actorId, peerId);
+    if (result.changed) {
+      await this.cache.invalidateFeedsBestEffort(
+        [actorId, peerId].flatMap((id) => [storyFeedKey(id), noteFeedKey(id)]),
+      );
+      this.realtime.emitRelationshipUpdated(actorId, peerId);
+    }
     return result.relationship;
   }
 }
