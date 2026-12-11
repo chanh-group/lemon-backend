@@ -37,8 +37,11 @@ export type AttachmentResponseSource = Pick<
   | "durationMs"
 >;
 
-/** Reaction columns consumed by the response mapper (no createdAt). */
-export type ReactionResponseSource = Pick<MessageReaction, "messageId" | "userId" | "emoji">;
+/** Keep the stored reaction time so every response can apply the same recency order. */
+export type ReactionResponseSource = Pick<
+  MessageReaction,
+  "messageId" | "userId" | "emoji" | "createdAt"
+>;
 
 /** Attachment columns consumed when resolving reply target previews. */
 export type ReplyAttachmentSource = Pick<

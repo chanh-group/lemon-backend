@@ -85,20 +85,22 @@ export async function mapAttachmentsToResponse(
 }
 
 export function groupReactions(
-  reactions?: { emoji: string; userId: string }[],
+  reactions?: { emoji: string; userId: string; createdAt: Date }[],
 ): MessageReactionSummary[] | undefined {
   if (!reactions || reactions.length === 0) return undefined;
-  const map = new Map<string, string[]>();
+  const map = new Map<string, { userIds: string[]; latest: number }>();
   for (const r of reactions) {
-    const list = map.get(r.emoji) ?? [];
-    list.push(r.userId);
-    map.set(r.emoji, list);
+    const group = map.get(r.emoji) ?? { userIds: [], latest: 0 };
+    group.userIds.push(r.userId);
+    group.latest = Math.max(group.latest, r.createdAt.getTime());
+    map.set(r.emoji, group);
   }
-  return Array.from(map.entries()).map(([emoji, userIds]) => ({
-    emoji,
-    count: userIds.length,
-    userIds,
-  }));
+  return Array.from(map.entries())
+    .sort(
+      ([emojiA, a], [emojiB, b]) =>
+        b.latest - a.latest || (emojiA < emojiB ? -1 : emojiA > emojiB ? 1 : 0),
+    )
+    .map(([emoji, { userIds }]) => ({ emoji, count: userIds.length, userIds }));
 }
 
 export function toMessageResponse(
