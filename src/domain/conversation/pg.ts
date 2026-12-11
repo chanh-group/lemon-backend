@@ -1,3 +1,4 @@
+import { readRelationships } from "../friend/policy.pg.js";
 import {
   getGroupMembership as getGroupMembershipInDb,
   isParticipant as isParticipantInDb,
@@ -143,6 +144,18 @@ export class ConversationPgRepository implements ConversationRepository {
   constructor(@InjectDrizzle() private readonly db: DrizzleDb) {}
 
   /** One-time snapshot backfill; unresolved references keep hard revoke disabled. */
+  async canEmitTyping(userId: string, conversationId: string): Promise<boolean> {
+    const conversation = await this.findById(conversationId, userId);
+    if (!conversation) return false;
+    if (conversation.kind === "GROUP") return true;
+    if (!conversation.partner) return false;
+    return Boolean(
+      (await readRelationships(this.db, userId, [conversation.partner.id])).get(
+        conversation.partner.id,
+      )?.permissions.emitTyping,
+    );
+  }
+
   async backfillRevocationBoundaries(): Promise<{
     boundaries: number;
     reads: number;

@@ -1,3 +1,4 @@
+import { relationshipRepositoryFixture } from "../friend/fixtures.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UserController } from "../../../../src/domain/user/controller.js";
 import type { UserService } from "../../../../src/domain/user/service.js";
@@ -35,7 +36,7 @@ describe("UserController", () => {
     search,
   } as unknown as UserService;
 
-  const controller = new UserController(mockUserService);
+  const controller = new UserController(mockUserService, relationshipRepositoryFixture());
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -45,7 +46,7 @@ describe("UserController", () => {
     it("returns mapped user when found", async () => {
       findByUsername.mockResolvedValueOnce(mockUser);
 
-      const res = await controller.getByUsername("@lemon_user");
+      const res = await controller.getByUsername("@lemon_user", { id: mockUser.id });
       expect(findByUsername).toHaveBeenCalledWith("lemon_user");
       expect(res).toEqual({
         success: true,
@@ -60,7 +61,7 @@ describe("UserController", () => {
     it("returns null when user not found", async () => {
       findByUsername.mockResolvedValueOnce(null);
 
-      const res = await controller.getByUsername("unknown");
+      const res = await controller.getByUsername("unknown", { id: mockUser.id });
       expect(res).toEqual({
         success: true,
         message: "OK",
@@ -73,7 +74,7 @@ describe("UserController", () => {
     it("returns mapped user when found", async () => {
       findByEmail.mockResolvedValueOnce(mockUser);
 
-      const res = await controller.getByEmail(" lemon@example.com ");
+      const res = await controller.getByEmail(" lemon@example.com ", { id: mockUser.id });
       expect(findByEmail).toHaveBeenCalledWith("lemon@example.com");
       expect(res).toEqual({
         success: true,
@@ -88,7 +89,7 @@ describe("UserController", () => {
     it("returns null when user not found", async () => {
       findByEmail.mockResolvedValueOnce(null);
 
-      const res = await controller.getByEmail("unknown@example.com");
+      const res = await controller.getByEmail("unknown@example.com", { id: mockUser.id });
       expect(res).toEqual({
         success: true,
         message: "OK",

@@ -1,7 +1,14 @@
+import { lockDirectContact } from "../../../../src/domain/friend/policy.pg.js";
+vi.mock("../../../../src/domain/friend/policy.pg.js", () => ({
+  lockDirectContact: vi.fn().mockResolvedValue(undefined),
+}));
+beforeEach(() => {
+  vi.mocked(lockDirectContact).mockReset().mockResolvedValue(undefined);
+});
 import type { SQL } from "drizzle-orm";
 import { asc, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DrizzleDb } from "../../../../src/configs/database.js";
 import { conversations } from "../../../../src/domain/conversation/schema.js";
 import { MessagePgRepository } from "../../../../src/domain/message/pg.js";
@@ -409,14 +416,11 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
       requiredFriendship: { userAId: senderId, userBId: "0193a2b1-0000-7000-8000-000000000002" },
     });
 
-    expect(txSelect.forMock).toHaveBeenCalledWith("share");
-    const lookup = render(txSelect.whereMock.mock.calls[2][0]);
-    expect(lookup.sql).toContain('"friendships"."user_low" =');
-    expect(lookup.sql).toContain('"friendships"."user_high" =');
-    expect(lookup.params).toEqual([senderId, "0193a2b1-0000-7000-8000-000000000002"]);
+    expect(lockDirectContact).toHaveBeenCalledWith(expect.anything(), conversationId, senderId);
   });
 
   it("rejects a direct message if the friendship was blocked before the transaction lock", async () => {
+    vi.mocked(lockDirectContact).mockRejectedValueOnce(new BusinessError("CONTACT_UNAVAILABLE"));
     const { db, txSelect, insertMock } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ kind: "DIRECT" }])
@@ -431,7 +435,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
         body: "Hello",
         requiredFriendship: { userAId: senderId, userBId: "0193a2b1-0000-7000-8000-000000000002" },
       }),
-    ).rejects.toMatchObject({ code: "USER_BLOCKED" });
+    ).rejects.toMatchObject({ code: "CONTACT_UNAVAILABLE" });
     expect(insertMock).not.toHaveBeenCalled();
   });
 
@@ -539,6 +543,7 @@ describe("MessagePgRepository.createMessageWithConversationUpdate", () => {
   });
 
   it("throws FRIENDSHIP_REQUIRED when the direct relation is not accepted", async () => {
+    vi.mocked(lockDirectContact).mockRejectedValueOnce(new BusinessError("FRIENDSHIP_REQUIRED"));
     const { db, txSelect, insertMock } = makeDb();
     txSelect.limitMock
       .mockResolvedValueOnce([{ kind: "DIRECT" }])
@@ -1044,6 +1049,7 @@ describe("MessagePgRepository.reactMessage", () => {
   });
 
   it("rejects a direct reaction if the friendship is blocked under the transaction lock", async () => {
+    vi.mocked(lockDirectContact).mockRejectedValueOnce(new BusinessError("CONTACT_UNAVAILABLE"));
     const { db, txSelect, transactionMock } = makeDb();
     activeMembership(txSelect, "DIRECT")
       .mockResolvedValueOnce([{ id: partnerId }])
@@ -1051,18 +1057,16 @@ describe("MessagePgRepository.reactMessage", () => {
     const repo = new MessagePgRepository(db);
 
     await expect(repo.reactMessage(senderId, messageId, "❤️")).rejects.toMatchObject({
-      code: "USER_BLOCKED",
+      code: "CONTACT_UNAVAILABLE",
     });
     expect(transactionMock).toHaveBeenCalledOnce();
-    expect(txSelect.forMock).toHaveBeenCalledWith("share");
+    expect(lockDirectContact).toHaveBeenCalledWith(expect.anything(), conversationId, senderId);
   });
 
   it("allows reaction to a direct call marker when the friendship is accepted under the lock", async () => {
     const { db, txSelect, insertMock } = makeDb();
-    activeMembership(txSelect, "DIRECT")
-      .mockResolvedValueOnce([{ id: partnerId }])
-      .mockResolvedValueOnce([{ status: "ACCEPTED" }])
-      .mockResolvedValueOnce([{ kind: "CALL" }]);
+    vi.mocked(lockDirectContact).mockResolvedValueOnce(partnerId);
+    activeMembership(txSelect, "DIRECT").mockResolvedValueOnce([{ kind: "CALL" }]);
     txSelect.limitMock.mockResolvedValueOnce([]); // no existing reaction
     txSelect.limitMock.mockResolvedValueOnce([{ emoji: "❤️", userId: senderId }]); // allReactions
     const repo = new MessagePgRepository(db);
@@ -1078,19 +1082,14 @@ describe("MessagePgRepository.reactMessage", () => {
     });
   });
 
-  it("skips the friendship gate when the direct partner has left the conversation", async () => {
+  it("does not bypass contact authorization when the direct partner has left", async () => {
     const { db, txSelect, insertMock } = makeDb();
-    activeMembership(txSelect, "DIRECT")
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ kind: "TEXT" }]);
-    txSelect.limitMock.mockResolvedValueOnce([]); // no existing reaction
-    txSelect.limitMock.mockResolvedValueOnce([]); // allReactions
-    const repo = new MessagePgRepository(db);
-
-    const result = await repo.reactMessage(senderId, messageId, "❤️");
-
-    expect(insertMock).toHaveBeenCalledWith(messageReactions);
-    expect(result).toEqual({ reactions: [], conversationId, messageKind: "TEXT" });
+    activeMembership(txSelect, "DIRECT");
+    vi.mocked(lockDirectContact).mockRejectedValueOnce(new BusinessError("CONTACT_UNAVAILABLE"));
+    await expect(
+      new MessagePgRepository(db).reactMessage(senderId, messageId, "❤️"),
+    ).rejects.toMatchObject({ code: "CONTACT_UNAVAILABLE" });
+    expect(insertMock).not.toHaveBeenCalled();
   });
 });
 

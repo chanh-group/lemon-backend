@@ -1,3 +1,5 @@
+import { RelationshipPgRepository } from "../../../../src/domain/friend/relationship.pg.js";
+import { RelationshipService } from "../../../../src/domain/friend/relationship.service.js";
 import { Global, Module } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { describe, expect, it, vi } from "vitest";
@@ -49,6 +51,10 @@ describe("User and Friend module wiring", () => {
     const moduleRef = await Test.createTestingModule({
       imports: [TestCacheModule, UserModule, FriendModule],
     })
+      .overrideProvider(RelationshipPgRepository)
+      .useValue({})
+      .overrideProvider(RelationshipService)
+      .useValue({})
       .overrideProvider(USER_REPOSITORY)
       .useValue({ updateProfile: vi.fn().mockResolvedValue(user) })
       .overrideProvider(FRIEND_REPOSITORY)

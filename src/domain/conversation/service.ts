@@ -1,3 +1,4 @@
+import { RelationshipPgRepository } from "../friend/relationship.pg.js";
 import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { ModuleRef } from "@nestjs/core";
 import { GROUP_CALL_MEMBERSHIP_HANDLER } from "../call/constants.js";
@@ -120,6 +121,7 @@ export class ConversationService {
     @Inject(USER_REPOSITORY) private readonly userRepo: UserRepository,
     private readonly friendService: FriendService,
     private readonly realtimeService: RealtimeService,
+    private readonly relationships: RelationshipPgRepository,
     @Optional() @Inject(REDIS_CLIENT) private readonly redis: Redis | null,
     @Optional() @Inject(RedisHealthService) private readonly redisHealth?: RedisHealthService,
     @Optional() @Inject(RedisMetricsService) private readonly metrics?: RedisMetricsService,
@@ -154,7 +156,11 @@ export class ConversationService {
 
     this.joinParticipantsBestEffort(conversation.id, [userId, targetUserId]);
 
-    return toConversationResponse(conversation);
+    return (
+      await this.relationships.enrich(userId, [toConversationResponse(conversation)], (row) =>
+        row.kind === "DIRECT" ? row.partner?.id : undefined,
+      )
+    )[0]!;
   }
 
   async createGroup(
@@ -416,15 +422,7 @@ export class ConversationService {
   ): Promise<CursorPage<ConversationResponse>> {
     const page = await this.convRepo.findUserConversations(userId, limit, cursor);
     const conversations = page.items;
-    const candidateFriendIds = conversations.flatMap((conversation) =>
-      conversation.kind === "DIRECT" && conversation.partner ? [conversation.partner.id] : [],
-    );
-    const friendIds = await this.friendService.findAcceptedFriendIds(userId, candidateFriendIds);
-    const list = conversations.filter(
-      (conversation) =>
-        conversation.kind !== "DIRECT" ||
-        Boolean(conversation.partner && friendIds.has(conversation.partner.id)),
-    );
+    const list = conversations;
 
     if (list.length === 0) return { ...page, items: [] };
 
@@ -433,7 +431,12 @@ export class ConversationService {
       if (!this.redis) {
         const counts = await this.rebuildUnreadBatch(list, userId);
         for (const conv of list) conv.unreadCount = counts.get(conv.id) ?? 0;
-        return { ...page, items: list.map(toConversationResponse) };
+        return {
+          ...page,
+          items: await this.relationships.enrich(userId, list.map(toConversationResponse), (row) =>
+            row.kind === "DIRECT" ? row.partner?.id : undefined,
+          ),
+        };
       }
 
       let results: [Error | null, unknown][] | null;
@@ -510,7 +513,12 @@ export class ConversationService {
       }
     }
 
-    return { ...page, items: list.map(toConversationResponse) };
+    return {
+      ...page,
+      items: await this.relationships.enrich(userId, list.map(toConversationResponse), (row) =>
+        row.kind === "DIRECT" ? row.partner?.id : undefined,
+      ),
+    };
   }
 
   async getById(conversationId: string, userId: string): Promise<ConversationResponse> {
@@ -523,9 +531,6 @@ export class ConversationService {
     }
     if (!conv) {
       throw new BusinessError("NOT_PARTICIPANT");
-    }
-    if (conv.kind === "DIRECT" && conv.partner) {
-      await this.friendService.assertCanChat(userId, conv.partner.id);
     }
 
     // Enrich with unreadCount and presence from Redis
@@ -570,7 +575,11 @@ export class ConversationService {
       }
     }
 
-    return toConversationResponse(conv);
+    return (
+      await this.relationships.enrich(userId, [toConversationResponse(conv)], (row) =>
+        row.kind === "DIRECT" ? row.partner?.id : undefined,
+      )
+    )[0]!;
   }
 
   private async rebuildUnread(
@@ -697,20 +706,17 @@ export class ConversationService {
     ]);
     if (!exists) throw new BusinessError("CONVERSATION_NOT_FOUND");
     if (!conversation) throw new BusinessError("NOT_PARTICIPANT");
-    // canAccessMessage already pins the message to this conversation; the
-    // friendship gate can run in the same round trip. updateLastRead rechecks
-    // the boundary under its transaction lock before writing.
-    await Promise.all([
-      this.convRepo.canAccessMessage(conversationId, userId, lastReadMessageId).then((allowed) => {
-        if (!allowed) throw new BusinessError("BAD_REQUEST");
-      }),
-      conversation.kind === "DIRECT" && conversation.partner
-        ? this.friendService.assertCanChat(userId, conversation.partner.id)
-        : Promise.resolve(),
-    ]);
+    // Personal read state stays writable; updateLastRead rechecks the boundary
+    // under its transaction lock. Contact policy only controls peer receipts.
+    if (!(await this.convRepo.canAccessMessage(conversationId, userId, lastReadMessageId)))
+      throw new BusinessError("BAD_REQUEST");
 
     await this.convRepo.updateLastRead(conversationId, userId, lastReadMessageId);
 
+    if (conversation.kind === "DIRECT" && conversation.partner) {
+      const snapshot = await this.relationships.snapshot(userId, conversation.partner.id);
+      if (!snapshot.permissions.sendReadReceipt) return;
+    }
     // Broadcast to room
     const recipientUserIds =
       conversation.kind === "GROUP"

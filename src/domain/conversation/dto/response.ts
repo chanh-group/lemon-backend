@@ -1,3 +1,4 @@
+import type { RelationshipSnapshot } from "../../friend/policy.js";
 export interface ConversationPartnerResponse {
   id: string;
   username: string;
@@ -7,6 +8,7 @@ export interface ConversationPartnerResponse {
 }
 
 export interface ConversationResponse {
+  relationship?: RelationshipSnapshot;
   id: string;
   kind: "DIRECT" | "GROUP";
   partner?: ConversationPartnerResponse;

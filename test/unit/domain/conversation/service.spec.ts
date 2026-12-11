@@ -1,3 +1,4 @@
+import { relationshipRepositoryFixture } from "../friend/fixtures.js";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Logger } from "@nestjs/common";
 import { ConversationService } from "../../../../src/domain/conversation/service.js";
@@ -162,6 +163,7 @@ describe("ConversationService", () => {
       mockUserRepo,
       mockFriendService,
       mockRealtimeService,
+      relationshipRepositoryFixture(),
       mockRedis,
     );
   });

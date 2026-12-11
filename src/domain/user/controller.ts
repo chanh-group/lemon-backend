@@ -1,3 +1,4 @@
+import { RelationshipPgRepository } from "../friend/relationship.pg.js";
 import { Body, Controller, Get, Param, Patch, Query } from "@nestjs/common";
 import { CurrentUser } from "../../utils/decorators.js";
 import type { AuthUser } from "../auth/types.js";
@@ -10,7 +11,10 @@ import { UserService } from "./service.js";
 
 @Controller("users")
 export class UserController {
-  constructor(private readonly userService: UserService) {}
+  constructor(
+    private readonly userService: UserService,
+    private readonly relationships: RelationshipPgRepository,
+  ) {}
 
   @Patch("me")
   async updateProfile(
@@ -49,26 +53,42 @@ export class UserController {
     );
     return {
       ...users,
-      items: users.items.map((user) => ({
-        id: user.id,
-        name: user.fullName,
-        username: user.username,
-        avatarUrl: user.avatarUrl ?? null,
-      })),
+      items: await this.relationships.enrich(
+        currentUser.id,
+        users.items.map((user) => ({
+          id: user.id,
+          name: user.fullName,
+          username: user.username,
+          avatarUrl: user.avatarUrl ?? null,
+        })),
+        (row) => row.id,
+      ),
     };
   }
 
   @Get("by-username/:username")
-  async getByUsername(@Param("username") username: string) {
+  async getByUsername(@Param("username") username: string, @CurrentUser() actor: AuthUser) {
     const cleanUsername = decodeURIComponent(username).trim().toLowerCase().replace(/^@/, "");
     const user = await this.userService.findByUsername(cleanUsername);
-    return ok(user ? toPublicUserResponse(user) : null);
+    return ok(
+      user
+        ? (
+            await this.relationships.enrich(actor.id, [toPublicUserResponse(user)], (row) => row.id)
+          )[0]!
+        : null,
+    );
   }
 
   @Get("by-email/:email")
-  async getByEmail(@Param("email") email: string) {
+  async getByEmail(@Param("email") email: string, @CurrentUser() actor: AuthUser) {
     const cleanEmail = decodeURIComponent(email).trim().toLowerCase();
     const user = await this.userService.findByEmail(cleanEmail);
-    return ok(user ? toPublicUserResponse(user) : null);
+    return ok(
+      user
+        ? (
+            await this.relationships.enrich(actor.id, [toPublicUserResponse(user)], (row) => row.id)
+          )[0]!
+        : null,
+    );
   }
 }
