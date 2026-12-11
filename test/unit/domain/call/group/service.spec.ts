@@ -1,3 +1,4 @@
+import { relationshipRepositoryFixture, directAccessFixture } from "../../friend/fixtures.js";
 import { v7 as uuidv7 } from "uuid";
 import { GroupCallService } from "../../../../../src/domain/call/group/service.js";
 import { REALTIME_EVENTS } from "../../../../../src/domain/realtime/constants.js";
@@ -1009,6 +1010,8 @@ describe("GroupCallService", () => {
       conversationRepo as unknown as ConversationRepository,
       cache,
       realtime as unknown as RealtimeService,
+      relationshipRepositoryFixture(),
+      directAccessFixture(),
       undefined,
       service,
     );

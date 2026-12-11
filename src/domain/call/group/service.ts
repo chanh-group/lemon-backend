@@ -618,7 +618,20 @@ export class GroupCallService
     }
   }
 
+  async authorizeMediaIdentity(callId: string, attemptId: string): Promise<void> {
+    await this.withCall(callId, async (data) => {
+      const mine = data.participants.find((member) => member.joinAttemptId === attemptId);
+      if (!mine) throw new BusinessError("CALL_UNAUTHORIZED_PARTICIPANT");
+      await this.assertMediaAccess(data, mine.userId, attemptId);
+    });
+  }
+
   private async issueToken(data: GroupCallData, userId: string, attemptId: string) {
+    const mine = await this.assertMediaAccess(data, userId, attemptId);
+    return this.media.token(data.call.id, attemptId, mine.user.fullName || mine.user.username);
+  }
+
+  private async assertMediaAccess(data: GroupCallData, userId: string, attemptId: string) {
     const mine = this.member(data, userId);
     if (data.call.status === "COMPLETED" || !GROUP_BUSY_STATES.has(mine.state))
       throw new BusinessError("CALL_INVALID_STATE");
@@ -628,6 +641,6 @@ export class GroupCallService
       groupBusyOwner(data.call.id, attemptId)
     )
       throw new SystemError("unavailable", "Group call busy ownership lost");
-    return this.media.token(data.call.id, attemptId, mine.user.fullName || mine.user.username);
+    return mine;
   }
 }

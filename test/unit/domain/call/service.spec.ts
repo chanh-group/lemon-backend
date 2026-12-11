@@ -1,3 +1,4 @@
+import { relationshipRepositoryFixture, directAccessFixture } from "../friend/fixtures.js";
 import { Logger } from "@nestjs/common";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { CallService } from "../../../../src/domain/call/service.js";
@@ -203,7 +204,15 @@ describe("CallService", () => {
       findSummaryById: userFindByIdMock,
     } as unknown as UserService;
 
-    service = new CallService(callRepo, convRepo, cache, realtimeService, userService);
+    service = new CallService(
+      callRepo,
+      convRepo,
+      cache,
+      realtimeService,
+      relationshipRepositoryFixture(),
+      directAccessFixture(),
+      userService,
+    );
   });
 
   afterEach(() => {
