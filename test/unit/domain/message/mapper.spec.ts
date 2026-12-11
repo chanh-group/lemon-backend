@@ -46,6 +46,14 @@ describe("groupReactions", () => {
     expect(rows[0]!.emoji).toBe("👍");
   });
 
+  it("ranks a larger but older group below a smaller, more recent group", () => {
+    const rows = [reaction("👍", "u1", 1), reaction("👍", "u2", 2), reaction("❤️", "u3", 3)];
+    const grouped = groupReactions(rows);
+    expect(grouped?.map((r) => r.emoji)).toEqual(["❤️", "👍"]);
+    expect(grouped?.[0]).toMatchObject({ emoji: "❤️", count: 1 });
+    expect(grouped?.[1]).toMatchObject({ emoji: "👍", count: 2 });
+  });
+
   it("recalculates recency after the newest member removes or changes their emoji", () => {
     const rows = [reaction("👍", "u1", 1), reaction("❤️", "u2", 2), reaction("😆", "u3", 3)];
     expect(groupReactions(rows)?.map((r) => r.emoji)).toEqual(["😆", "❤️", "👍"]);
@@ -54,11 +62,17 @@ describe("groupReactions", () => {
       "😆",
       "👍",
     ]);
+    expect(groupReactions(rows.filter((r) => r.emoji !== "😆"))?.map((r) => r.emoji)).toEqual([
+      "❤️",
+      "👍",
+    ]);
   });
 
   it("uses a stable tie break and omits internal timestamps from the response", () => {
     const rows = [reaction("👍", "u1", 1), reaction("❤️", "u2", 1)];
     expect(groupReactions(rows)).toEqual(groupReactions([...rows].reverse()));
+    const emojis = groupReactions(rows)?.map((r) => r.emoji);
+    expect(emojis).toEqual([...emojis!].sort());
     expect(groupReactions(rows)?.[0]).not.toHaveProperty("createdAt");
     expect(groupReactions(rows)?.[0]).not.toHaveProperty("latest");
   });
