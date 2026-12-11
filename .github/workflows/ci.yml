@@ -140,8 +140,63 @@ jobs:
           fi
           git reset --hard origin/release
 
-          docker compose -p lemoncore -f docker-compose.prod.yml config --quiet
-          docker compose -p lemoncore -f docker-compose.prod.yml up -d --build
+          compose=(docker compose -p lemoncore -f docker-compose.prod.yml)
+          "${compose[@]}" config --quiet
+
+          needs_block_backfill=$("${compose[@]}" exec -T db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
+          SELECT NOT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = 'user_blocks'
+          );
+          SQL
+          )
+
+          if [ "$needs_block_backfill" = t ]; then
+            echo "user_blocks migration is pending; preparing maintenance deployment"
+            "${compose[@]}" build api migrate
+
+            umask 077
+            backup_dir=/srv/lemoncore-backups
+            mkdir -p "$backup_dir"
+            chmod 700 "$backup_dir"
+            backup_file="$backup_dir/pre-user-blocks-$(date -u +%Y%m%dT%H%M%SZ).dump"
+            "${compose[@]}" exec -T db sh -lc 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_file"
+            test -s "$backup_file"
+            "${compose[@]}" exec -T db pg_restore --list < "$backup_file" > /dev/null
+            echo "Database backup created and verified: $backup_file"
+
+            api_stopped=0
+            backfill_started=0
+            restart_api_if_safe() {
+              local exit_code=$?
+              if [ "$exit_code" -ne 0 ] && [ "$api_stopped" -eq 1 ] && [ "$backfill_started" -eq 0 ]; then
+                echo "Migration failed before backfill; restarting the old API" >&2
+                "${compose[@]}" start api || true
+              fi
+              return "$exit_code"
+            }
+            trap restart_api_if_safe EXIT
+
+            "${compose[@]}" stop api
+            api_stopped=1
+            "${compose[@]}" run --rm --no-deps migrate
+            backfill_started=1
+            "${compose[@]}" run --rm --no-deps api bun run db:backfill:user-blocks
+
+            remaining_blocked=$("${compose[@]}" exec -T db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
+          SELECT count(*) FROM friendships WHERE status = 'BLOCKED';
+          SQL
+          )
+            if [ "$remaining_blocked" -ne 0 ]; then
+              echo "Backfill left $remaining_blocked legacy BLOCKED friendship rows; keeping the API stopped" >&2
+              exit 1
+            fi
+
+            api_stopped=0
+            trap - EXIT
+          fi
+
+          "${compose[@]}" up -d --build
 
           for attempt in $(seq 1 30); do
             if curl -fsS --max-time 5 https://api.lnguienl.online/api/health/ready; then
