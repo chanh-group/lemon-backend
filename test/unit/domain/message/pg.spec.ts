@@ -779,6 +779,7 @@ describe("MessagePgRepository.findTimeline", () => {
             message_id: messageId,
             user_id: reactionRow.userId,
             emoji: reactionRow.emoji,
+            reaction_created_at: reactionRow.createdAt.toISOString(),
           },
           {
             detail_type: "call",
@@ -808,7 +809,7 @@ describe("MessagePgRepository.findTimeline", () => {
         body: null,
         callId,
         attachments: [{ id: attachmentRow.id, objectKey: attachmentRow.objectKey }],
-        reactions: [{ messageId, userId: senderId, emoji: "❤️" }],
+        reactions: [{ messageId, userId: senderId, emoji: "❤️", createdAt: reactionRow.createdAt }],
         call: {
           ...call,
           conversationId,
@@ -840,6 +841,7 @@ describe("MessagePgRepository.findTimeline", () => {
       /from message_reactions\s+where "message_reactions"\."message_id" in/,
     );
     expect(detailsSql).toMatch(/from calls\s+left join/);
+    expect(detailsSql).toContain("message_reactions.created_at");
     expect(detailsSql).toContain('where "calls"."id" in');
     expect(details.sql).not.toMatch(/SELECT\s+\*/i);
     expect(details.params).toContain(messageId);
@@ -1023,8 +1025,8 @@ describe("MessagePgRepository.reactMessage", () => {
     activeMembership(txSelect, "GROUP").mockResolvedValueOnce([{ kind: "TEXT" }]);
     txSelect.limitMock.mockResolvedValueOnce([{ emoji: "👍", userId: senderId }]); // existing reaction differs
     txSelect.limitMock.mockResolvedValueOnce([
-      { emoji: "❤️", userId: senderId },
-      { emoji: "❤️", userId: "user-2" },
+      { emoji: "❤️", userId: senderId, createdAt: reactionRow.createdAt },
+      { emoji: "❤️", userId: "user-2", createdAt: reactionRow.createdAt },
     ]); // allReactions query
     const repo = new MessagePgRepository(db);
 
@@ -1035,6 +1037,17 @@ describe("MessagePgRepository.reactMessage", () => {
       messageId,
       userId: senderId,
       emoji: "❤️",
+      createdAt: expect.anything(),
+    });
+    const inserted = valuesMock.mock.calls[0]![0] as { createdAt: SQL };
+    expect(render(inserted.createdAt).sql).toBe("clock_timestamp()");
+    expect(render(dbOnConflictMock.mock.calls[0]![0].set.createdAt as SQL).sql).toBe(
+      "clock_timestamp()",
+    );
+    expect(txSelect.selectMock).toHaveBeenLastCalledWith({
+      emoji: messageReactions.emoji,
+      userId: messageReactions.userId,
+      createdAt: messageReactions.createdAt,
     });
     expect(dbOnConflictMock).toHaveBeenCalled();
     expect(result.conversationId).toBe(conversationId);
@@ -1064,7 +1077,9 @@ describe("MessagePgRepository.reactMessage", () => {
       .mockResolvedValueOnce([{ status: "ACCEPTED" }])
       .mockResolvedValueOnce([{ kind: "CALL" }]);
     txSelect.limitMock.mockResolvedValueOnce([]); // no existing reaction
-    txSelect.limitMock.mockResolvedValueOnce([{ emoji: "❤️", userId: senderId }]); // allReactions
+    txSelect.limitMock.mockResolvedValueOnce([
+      { emoji: "❤️", userId: senderId, createdAt: reactionRow.createdAt },
+    ]); // allReactions
     const repo = new MessagePgRepository(db);
 
     const result = await repo.reactMessage(senderId, messageId, "❤️");
@@ -1462,6 +1477,12 @@ describe("MessagePgRepository.findById", () => {
     const reactionLookup = render(dbSelect.whereMock.mock.calls[2][0]);
     expect(reactionLookup.sql).toContain('"message_reactions"."message_id" =');
     expect(reactionLookup.params).toEqual([messageId]);
+    expect(dbSelect.selectMock).toHaveBeenLastCalledWith({
+      messageId: messageReactions.messageId,
+      userId: messageReactions.userId,
+      emoji: messageReactions.emoji,
+      createdAt: messageReactions.createdAt,
+    });
   });
 });
 

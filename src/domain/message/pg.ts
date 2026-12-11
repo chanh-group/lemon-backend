@@ -797,6 +797,7 @@ export class MessagePgRepository implements MessageRepository {
             call_kind: "DIRECT" | "GROUP" | null;
             joined_count: number | null;
             host_user_id: string | null;
+            reaction_created_at: Date | string | null;
           }>(sql`
         SELECT 'attachment'::text AS detail_type, message_attachments.message_id, message_attachments.id,
           message_attachments.kind::text AS kind, message_attachments.object_key,
@@ -808,7 +809,8 @@ export class MessagePgRepository implements MessageRepository {
           NULL::text AS media, NULL::text AS status,
           NULL::timestamptz AS started_at, NULL::timestamptz AS answered_at,
           NULL::timestamptz AS ended_at, NULL::text AS end_reason, NULL::integer AS duration_secs,
-          NULL::text AS call_kind, NULL::integer AS joined_count, NULL::uuid AS host_user_id
+          NULL::text AS call_kind, NULL::integer AS joined_count, NULL::uuid AS host_user_id,
+          NULL::timestamptz AS reaction_created_at
         FROM message_attachments
         WHERE ${inArray(messageAttachments.messageId, messageIds)}
         UNION ALL
@@ -818,7 +820,7 @@ export class MessagePgRepository implements MessageRepository {
           message_reactions.user_id, message_reactions.emoji,
           NULL::uuid, NULL::uuid, NULL::uuid, NULL::text, NULL::text,
           NULL::timestamptz, NULL::timestamptz, NULL::timestamptz, NULL::text, NULL::integer,
-          NULL::text, NULL::integer, NULL::uuid
+          NULL::text, NULL::integer, NULL::uuid, message_reactions.created_at
         FROM message_reactions
         WHERE ${inArray(messageReactions.messageId, messageIds)}
         UNION ALL
@@ -829,7 +831,7 @@ export class MessagePgRepository implements MessageRepository {
           calls.conversation_id, calls.caller_id, calls.callee_id,
           calls.media::text, calls.status::text, calls.started_at,
           calls.answered_at, calls.ended_at, calls.end_reason, calls.duration_secs,
-          calls.kind::text, roster.joined_count, roster.host_user_id
+          calls.kind::text, roster.joined_count, roster.host_user_id, NULL::timestamptz
         FROM calls
         LEFT JOIN (
           SELECT call_id, (count(*) FILTER (WHERE state = 'JOINED'))::int AS joined_count,
@@ -863,7 +865,12 @@ export class MessagePgRepository implements MessageRepository {
               attachmentsByMessageId.set(row.message_id, list);
             } else if (row.detail_type === "reaction") {
               const list = reactionsByMessageId.get(row.message_id) ?? [];
-              list.push({ messageId: row.message_id, userId: row.user_id!, emoji: row.emoji! });
+              list.push({
+                messageId: row.message_id,
+                userId: row.user_id!,
+                emoji: row.emoji!,
+                createdAt: new Date(row.reaction_created_at!),
+              });
               reactionsByMessageId.set(row.message_id, list);
             } else {
               callsById.set(row.id!, {
@@ -1192,6 +1199,7 @@ export class MessagePgRepository implements MessageRepository {
           messageId: messageReactions.messageId,
           userId: messageReactions.userId,
           emoji: messageReactions.emoji,
+          createdAt: messageReactions.createdAt,
         })
         .from(messageReactions)
         .where(eq(messageReactions.messageId, messageId)),
@@ -1673,15 +1681,19 @@ export class MessagePgRepository implements MessageRepository {
       } else {
         await tx
           .insert(messageReactions)
-          .values({ messageId, userId, emoji })
+          .values({ messageId, userId, emoji, createdAt: sql`clock_timestamp()` })
           .onConflictDoUpdate({
             target: [messageReactions.messageId, messageReactions.userId],
-            set: { emoji, createdAt: sql`now()` },
+            set: { emoji, createdAt: sql`clock_timestamp()` },
           });
       }
 
       const allReactions = await tx
-        .select({ emoji: messageReactions.emoji, userId: messageReactions.userId })
+        .select({
+          emoji: messageReactions.emoji,
+          userId: messageReactions.userId,
+          createdAt: messageReactions.createdAt,
+        })
         .from(messageReactions)
         .where(eq(messageReactions.messageId, messageId));
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toMessageResponse } from "../../../../src/domain/message/dto/mapper.js";
+import { groupReactions, toMessageResponse } from "../../../../src/domain/message/dto/mapper.js";
 import type { Message } from "../../../../src/domain/message/schema.js";
 
 function makeMessage(overrides: Partial<Message> = {}): Message {
@@ -21,6 +21,67 @@ function makeMessage(overrides: Partial<Message> = {}): Message {
     callId: overrides.callId ?? null,
   };
 }
+
+describe("groupReactions", () => {
+  const reaction = (emoji: string, userId: string, seconds: number) => ({
+    emoji,
+    userId,
+    createdAt: new Date(Date.UTC(2026, 11, 11, 10, 0, seconds)),
+  });
+
+  it("orders distinct emoji by their newest remaining member, independently of count or row order", () => {
+    const rows = [
+      reaction("👍", "u1", 1),
+      reaction("❤️", "u2", 2),
+      reaction("😆", "u3", 3),
+      reaction("👍", "u4", 4),
+    ];
+    const expected = [
+      { emoji: "👍", count: 2, userIds: ["u1", "u4"] },
+      { emoji: "😆", count: 1, userIds: ["u3"] },
+      { emoji: "❤️", count: 1, userIds: ["u2"] },
+    ];
+    expect(groupReactions(rows)).toEqual(expected);
+    expect(groupReactions([rows[2]!, rows[1]!, rows[0]!, rows[3]!])).toEqual(expected);
+    expect(rows[0]!.emoji).toBe("👍");
+  });
+
+  it("ranks a larger but older group below a smaller, more recent group", () => {
+    const rows = [reaction("👍", "u1", 1), reaction("👍", "u2", 2), reaction("❤️", "u3", 3)];
+    const grouped = groupReactions(rows);
+    expect(grouped?.map((r) => r.emoji)).toEqual(["❤️", "👍"]);
+    expect(grouped?.[0]).toMatchObject({ emoji: "❤️", count: 1 });
+    expect(grouped?.[1]).toMatchObject({ emoji: "👍", count: 2 });
+  });
+
+  it("recalculates recency after the newest member removes or changes their emoji", () => {
+    const rows = [reaction("👍", "u1", 1), reaction("❤️", "u2", 2), reaction("😆", "u3", 3)];
+    expect(groupReactions(rows)?.map((r) => r.emoji)).toEqual(["😆", "❤️", "👍"]);
+    expect(groupReactions([...rows, reaction("❤️", "u4", 4)])?.map((r) => r.emoji)).toEqual([
+      "❤️",
+      "😆",
+      "👍",
+    ]);
+    expect(groupReactions(rows.filter((r) => r.emoji !== "😆"))?.map((r) => r.emoji)).toEqual([
+      "❤️",
+      "👍",
+    ]);
+  });
+
+  it("uses a stable tie break and omits internal timestamps from the response", () => {
+    const rows = [reaction("👍", "u1", 1), reaction("❤️", "u2", 1)];
+    expect(groupReactions(rows)).toEqual(groupReactions([...rows].reverse()));
+    const emojis = groupReactions(rows)?.map((r) => r.emoji);
+    expect(emojis).toEqual([...emojis!].sort());
+    expect(groupReactions(rows)?.[0]).not.toHaveProperty("createdAt");
+    expect(groupReactions(rows)?.[0]).not.toHaveProperty("latest");
+  });
+
+  it("omits empty reaction summaries", () => {
+    expect(groupReactions()).toBeUndefined();
+    expect(groupReactions([])).toBeUndefined();
+  });
+});
 
 describe("toMessageResponse", () => {
   it("returns only call display metadata and no connection credentials", () => {
