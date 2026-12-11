@@ -1,3 +1,5 @@
+import { lockContactPair, lockPendingFriendRequest, readRelationships } from "./policy.pg.js";
+import { BusinessError } from "../../utils/errors/business.js";
 import { Injectable } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
@@ -59,20 +61,26 @@ export class FriendPgRepository implements FriendRepository {
   }
 
   async createRequest(requesterId: string, addresseeId: string) {
-    const [userLow, userHigh] = canonicalPair(requesterId, addresseeId);
-    const [created] = await this.db
-      .insert(friendships)
-      .values({ requesterId, addresseeId, userLow, userHigh, status: "PENDING" })
-      .onConflictDoNothing({
-        target: [friendships.userLow, friendships.userHigh],
-      })
-      .returning(friendshipColumns);
-
-    if (created) return { friendship: created, created: true };
-
-    const existing = await this.findByPair(requesterId, addresseeId);
-    if (existing) return { friendship: existing, created: false };
-    throw new SystemError("database", "Friend request conflict row was not found");
+    return this.db.transaction(async (tx) => {
+      await lockContactPair(tx, requesterId, addresseeId);
+      const state = (await readRelationships(tx, requesterId, [addresseeId])).get(addresseeId)!;
+      if (state.state === "BLOCKED_BY_ME" || state.state === "UNAVAILABLE")
+        throw new BusinessError("CONTACT_UNAVAILABLE");
+      const [userLow, userHigh] = canonicalPair(requesterId, addresseeId);
+      const [created] = await tx
+        .insert(friendships)
+        .values({ requesterId, addresseeId, userLow, userHigh, status: "PENDING" })
+        .onConflictDoNothing({ target: [friendships.userLow, friendships.userHigh] })
+        .returning(friendshipColumns);
+      if (created) return { friendship: created, created: true };
+      const [existing] = await tx
+        .select(friendshipColumns)
+        .from(friendships)
+        .where(and(eq(friendships.userLow, userLow), eq(friendships.userHigh, userHigh)))
+        .limit(1);
+      if (!existing) throw new SystemError("database", "Friend request conflict row was not found");
+      return { friendship: existing, created: false };
+    });
   }
 
   async listFriendsPage(userId: string, cursor: string | undefined, limit: number) {
@@ -264,6 +272,7 @@ export class FriendPgRepository implements FriendRepository {
     addresseeId: string,
   ): Promise<AcceptedFriendRequest | null> {
     return this.db.transaction(async (tx) => {
+      if (!(await lockPendingFriendRequest(tx, requestId, addresseeId))) return null;
       const [accepted] = await tx
         .update(friendships)
         .set({ status: "ACCEPTED", respondedAt: sql`now()`, updatedAt: sql`now()` })
@@ -388,41 +397,20 @@ export class FriendPgRepository implements FriendRepository {
   }
 
   async deleteAcceptedPair(userAId: string, userBId: string): Promise<boolean> {
-    const [userLow, userHigh] = canonicalPair(userAId, userBId);
-    const [row] = await this.db
-      .delete(friendships)
-      .where(
-        and(
-          eq(friendships.userLow, userLow),
-          eq(friendships.userHigh, userHigh),
-          eq(friendships.status, "ACCEPTED"),
-        ),
-      )
-      .returning({ id: friendships.id });
-    return Boolean(row);
-  }
-
-  async blockPair(blockerId: string, targetId: string): Promise<void> {
-    const [userLow, userHigh] = canonicalPair(blockerId, targetId);
-    await this.db
-      .insert(friendships)
-      .values({
-        requesterId: blockerId,
-        addresseeId: targetId,
-        userLow,
-        userHigh,
-        status: "BLOCKED",
-        respondedAt: sql`now()`,
-      })
-      .onConflictDoUpdate({
-        target: [friendships.userLow, friendships.userHigh],
-        set: {
-          requesterId: blockerId,
-          addresseeId: targetId,
-          status: "BLOCKED",
-          respondedAt: sql`now()`,
-          updatedAt: sql`now()`,
-        },
-      });
+    return this.db.transaction(async (tx) => {
+      await lockContactPair(tx, userAId, userBId);
+      const [userLow, userHigh] = canonicalPair(userAId, userBId);
+      const [row] = await tx
+        .delete(friendships)
+        .where(
+          and(
+            eq(friendships.userLow, userLow),
+            eq(friendships.userHigh, userHigh),
+            eq(friendships.status, "ACCEPTED"),
+          ),
+        )
+        .returning({ id: friendships.id });
+      return Boolean(row);
+    });
   }
 }

@@ -1,3 +1,10 @@
+vi.mock("../../../../src/domain/friend/policy.pg.js", () => ({
+  lockContactPair: vi.fn().mockResolvedValue(undefined),
+  lockPendingFriendRequest: vi.fn().mockResolvedValue(true),
+  readRelationships: vi.fn(
+    async (_db, _actor, peers: string[]) => new Map(peers.map((id) => [id, { state: "NONE" }])),
+  ),
+}));
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +14,9 @@ import { FriendPgRepository } from "../../../../src/domain/friend/pg.js";
 import { friendships } from "../../../../src/domain/friend/schema.js";
 import { SystemError } from "../../../../src/utils/errors/system.js";
 
+function transactional<T extends object>(db: T) {
+  return { ...db, transaction: async <R>(work: (tx: T) => Promise<R>) => work(db) };
+}
 const userId = "0193a2b1-0000-7000-8000-000000000001";
 const friendId = "0193a2b1-0000-7000-8000-000000000002";
 const otherFriendId = "0193a2b1-0000-7000-8000-000000000003";
@@ -78,7 +88,7 @@ describe("FriendPgRepository.getAcceptedFriendIds", () => {
     ]);
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.getAcceptedFriendIds(userId)).resolves.toEqual([friendId, otherFriendId]);
 
@@ -94,7 +104,7 @@ describe("FriendPgRepository.getAcceptedFriendIds", () => {
     const where = vi.fn().mockResolvedValue([]);
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.getAcceptedFriendIds(userId)).resolves.toEqual([]);
     expect(where).toHaveBeenCalledOnce();
@@ -106,7 +116,9 @@ describe("FriendPgRepository.deleteOutgoingRequest", () => {
     const returning = vi.fn().mockResolvedValue([{ id: "req-1", addresseeId: friendId }]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteOutgoingRequest("req-1", userId)).resolves.toEqual({
       id: "req-1",
@@ -125,7 +137,9 @@ describe("FriendPgRepository.deleteOutgoingRequest", () => {
     const returning = vi.fn().mockResolvedValue([]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteOutgoingRequest("missing", userId)).resolves.toBeNull();
   });
@@ -136,7 +150,9 @@ describe("FriendPgRepository.deleteIncomingRequest", () => {
     const returning = vi.fn().mockResolvedValue([{ id: "req-1", requesterId: friendId }]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteIncomingRequest("req-1", userId)).resolves.toEqual({
       id: "req-1",
@@ -155,7 +171,9 @@ describe("FriendPgRepository.deleteIncomingRequest", () => {
     const returning = vi.fn().mockResolvedValue([]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteIncomingRequest("missing", userId)).resolves.toBeNull();
   });
@@ -167,7 +185,7 @@ describe("FriendPgRepository.findByPair", () => {
     const where = vi.fn().mockReturnValue({ limit });
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.findByPair(friendId, userId)).resolves.toEqual({
       id: "fri-1",
@@ -187,7 +205,7 @@ describe("FriendPgRepository.findByPair", () => {
     const where = vi.fn().mockReturnValue({ limit });
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.findByPair(userId, friendId)).resolves.toBeNull();
     expect(limit).toHaveBeenCalledWith(1);
@@ -201,7 +219,7 @@ describe("FriendPgRepository.createRequest", () => {
     const onConflictDoNothing = vi.fn(() => ({ returning }));
     const values = vi.fn().mockReturnValue({ onConflictDoNothing });
     const insert = vi.fn(() => ({ values }));
-    const repo = new FriendPgRepository({ insert } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ insert }) as unknown as DrizzleDb);
 
     await expect(repo.createRequest(friendId, userId)).resolves.toEqual({
       friendship: { id: "fri-1", status: "PENDING" },
@@ -231,7 +249,7 @@ describe("FriendPgRepository.createRequest", () => {
     const where = vi.fn().mockReturnValue({ limit });
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ insert, select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ insert, select }) as unknown as DrizzleDb);
 
     await expect(repo.createRequest(userId, friendId)).resolves.toEqual({
       friendship: existing,
@@ -255,7 +273,7 @@ describe("FriendPgRepository.createRequest", () => {
     const where = vi.fn().mockReturnValue({ limit });
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ insert, select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ insert, select }) as unknown as DrizzleDb);
 
     const pending = repo.createRequest(userId, friendId);
     await expect(pending).rejects.toBeInstanceOf(SystemError);
@@ -283,7 +301,7 @@ describe("FriendPgRepository.listFriendsPage", () => {
       avatarUrl: null,
     };
     limit.mockResolvedValueOnce([outgoing]).mockResolvedValueOnce([incoming]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const page = await repo.listFriendsPage(userId, undefined, 10);
 
@@ -345,7 +363,7 @@ describe("FriendPgRepository.listFriendsPage", () => {
           avatarUrl: null,
         },
       ]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const page = await repo.listFriendsPage(userId, undefined, 1);
 
@@ -359,7 +377,7 @@ describe("FriendPgRepository.listFriendsPage", () => {
   it("applies the decoded cursor to both friend queries", async () => {
     const { select, where, limit } = makeJoinLimitChain();
     limit.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const page = await repo.listFriendsPage(userId, makeCursor(day2, "fri-x"), 10);
 
@@ -383,7 +401,7 @@ describe("FriendPgRepository.listFriendsPage", () => {
   it("ignores a corrupt cursor and queries the first page", async () => {
     const { select, where, limit } = makeJoinLimitChain();
     limit.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const page = await repo.listFriendsPage(userId, "!!!!", 10);
 
@@ -400,7 +418,7 @@ describe("FriendPgRepository.findAcceptedFriendIds", () => {
     const where = vi.fn();
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.findAcceptedFriendIds(userId, [])).resolves.toEqual(new Set());
     expect(select).not.toHaveBeenCalled();
@@ -413,7 +431,7 @@ describe("FriendPgRepository.findAcceptedFriendIds", () => {
     ]);
     const from = vi.fn(() => ({ where }));
     const select = vi.fn(() => ({ from }));
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     await expect(repo.findAcceptedFriendIds(userId, [friendId, otherFriendId])).resolves.toEqual(
       new Set([friendId, otherFriendId]),
@@ -450,7 +468,7 @@ describe("FriendPgRepository.listRequestsPage", () => {
       user: { id: otherFriendId, name: "Friend B", username: "friend_b", avatarUrl: null },
     };
     limit.mockResolvedValueOnce([inRow]).mockResolvedValueOnce([outRow]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const result = await repo.listRequestsPage(userId, undefined, undefined, 10);
 
@@ -473,7 +491,7 @@ describe("FriendPgRepository.listRequestsPage", () => {
   it("applies each decoded cursor to its own request query", async () => {
     const { select, where, limit } = makeJoinLimitChain();
     limit.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const result = await repo.listRequestsPage(
       userId,
@@ -518,7 +536,7 @@ describe("FriendPgRepository.listRequestsPage", () => {
       user: { id: otherFriendId, name: "Friend C", username: "friend_c", avatarUrl: null },
     };
     limit.mockResolvedValueOnce([inA, inB]).mockResolvedValueOnce([outA]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const result = await repo.listRequestsPage(userId, undefined, undefined, 1);
 
@@ -533,7 +551,7 @@ describe("FriendPgRepository.listRequestsPage", () => {
   it("returns empty pages when the user has no pending requests", async () => {
     const { select, where, limit } = makeJoinLimitChain();
     limit.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-    const repo = new FriendPgRepository({ select } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(transactional({ select }) as unknown as DrizzleDb);
 
     const result = await repo.listRequestsPage(userId, undefined, undefined, 10);
 
@@ -761,7 +779,9 @@ describe("FriendPgRepository.deleteAcceptedPair", () => {
     const returning = vi.fn().mockResolvedValue([{ id: "fri-1" }]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteAcceptedPair(friendId, userId)).resolves.toBe(true);
 
@@ -777,55 +797,11 @@ describe("FriendPgRepository.deleteAcceptedPair", () => {
     const returning = vi.fn().mockResolvedValue([]);
     const where = vi.fn().mockReturnValue({ returning });
     const deleteFn = vi.fn(() => ({ where }));
-    const repo = new FriendPgRepository({ delete: deleteFn } as unknown as DrizzleDb);
+    const repo = new FriendPgRepository(
+      transactional({ delete: deleteFn }) as unknown as DrizzleDb,
+    );
 
     await expect(repo.deleteAcceptedPair(userId, friendId)).resolves.toBe(false);
     expect(returning).toHaveBeenCalledWith({ id: friendships.id });
-  });
-});
-
-describe("FriendPgRepository.blockPair", () => {
-  it("upserts the blocked pair with canonical columns and refreshes timestamps", async () => {
-    const onConflictDoUpdate = vi.fn();
-    const values = vi.fn().mockReturnValue({ onConflictDoUpdate });
-    const insert = vi.fn(() => ({ values }));
-    const repo = new FriendPgRepository({ insert } as unknown as DrizzleDb);
-
-    await expect(repo.blockPair(friendId, userId)).resolves.toBeUndefined();
-
-    const inserted = values.mock.calls[0][0] as {
-      requesterId: string;
-      addresseeId: string;
-      userLow: string;
-      userHigh: string;
-      status: string;
-      respondedAt: SQL;
-    };
-    expect(inserted).toMatchObject({
-      requesterId: friendId,
-      addresseeId: userId,
-      userLow: userId,
-      userHigh: friendId,
-      status: "BLOCKED",
-    });
-    expect(render(inserted.respondedAt).sql).toBe("now()");
-    const config = onConflictDoUpdate.mock.calls[0][0] as {
-      target: unknown[];
-      set: {
-        requesterId: string;
-        addresseeId: string;
-        status: string;
-        respondedAt: SQL;
-        updatedAt: SQL;
-      };
-    };
-    expect(config.target).toEqual([friendships.userLow, friendships.userHigh]);
-    expect(config.set).toMatchObject({
-      requesterId: friendId,
-      addresseeId: userId,
-      status: "BLOCKED",
-    });
-    expect(render(config.set.respondedAt).sql).toBe("now()");
-    expect(render(config.set.updatedAt).sql).toBe("now()");
   });
 });

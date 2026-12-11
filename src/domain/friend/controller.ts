@@ -139,16 +139,4 @@ export class FriendController {
     await this.service.removeFriend(userId, friendId);
     return messageOnly(t("FRIEND_REMOVED", lang));
   }
-
-  @Post(":friendId/block")
-  @HttpCode(HttpStatus.OK)
-  async blockUser(
-    @Req() req: { user?: unknown },
-    @Param("friendId", ParseUUIDPipe) friendId: string,
-    @Lang() lang: string,
-  ) {
-    const { id: userId }: AuthUser = getAuthUser(req);
-    await this.service.blockUser(userId, friendId);
-    return messageOnly(t("USER_BLOCKED_CONFIRMATION", lang));
-  }
 }
