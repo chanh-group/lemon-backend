@@ -34,11 +34,27 @@ services:
       LIVEKIT_PORT: "7880"
       LIVEKIT_KEYS: "devkey: dev_secret_at_least_32_bytes_long_for_local_only"
       LIVEKIT_REDIS_ADDRESS: redis:6379
+      NODE_IP: ${NODE_IP:-127.0.0.1}
+      UDP_PORT: "7882"
     ports:
-      - "7880:7880"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
     depends_on:
       redis:
         condition: service_healthy
+
+  media-gateway:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7880:8080"
+    volumes:
+      - ./MediaGateway.Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      api:
+        condition: service_started
+      livekit:
+        condition: service_started
 
   # Runs drizzle migrations once, then exits; api waits for it.
   migrate:
@@ -68,6 +84,7 @@ services:
       FRONTEND_URL: http://localhost:5173
       JWT_SECRET: local_dev_jwt_secret_at_least_32_bytes_long_123
       LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:-ws://localhost:7880}
       LIVEKIT_API_KEY: devkey
       LIVEKIT_API_SECRET: dev_secret_at_least_32_bytes_long_for_local_only
     depends_on:

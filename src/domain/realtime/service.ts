@@ -38,6 +38,34 @@ const logger = new Logger("RealtimeService");
 export class RealtimeService {
   constructor(private readonly gateway: ChatGateway) {}
 
+  clearDirectTyping(conversationId: string, actorId: string, peerId: string): void {
+    if (!this.gateway?.server) return;
+    try {
+      for (const userId of [actorId, peerId])
+        this.gateway.server.to(convRoom(conversationId)).emit(REALTIME_EVENTS.TYPING, {
+          conversationId,
+          userId,
+          isTyping: false,
+        });
+    } catch (err) {
+      logger.warn("Direct typing reset delivery failed", { err });
+    }
+  }
+
+  emitRelationshipUpdated(actorId: string, peerId: string): void {
+    if (!this.gateway?.server) return;
+    try {
+      this.gateway.server
+        .to(userRoom(actorId))
+        .emit(REALTIME_EVENTS.RELATIONSHIP_UPDATED, { peerId });
+      this.gateway.server
+        .to(userRoom(peerId))
+        .emit(REALTIME_EVENTS.RELATIONSHIP_UPDATED, { peerId: actorId });
+    } catch (err) {
+      logger.warn("Relationship invalidation delivery failed", { err });
+    }
+  }
+
   /** Emit only after commit. Caller supplies authorized users; rooms form a union for socket deduplication. */
   emitGroupCallEvent<Event extends GroupCallEventName>(
     event: Event,

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { CONTACT_PAIR_LOCK_NAMESPACE } from "../../src/domain/friend/constants.js";
 import { Pool, type PoolClient } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq, inArray } from "drizzle-orm";
@@ -101,6 +102,7 @@ describe.skipIf(!url)("message write ordering on PostgreSQL", () => {
     conversationId: string,
     task: () => Promise<unknown>,
     change: (client: PoolClient) => Promise<unknown>,
+    lockPair = false,
   ): Promise<Outcome> {
     const client = await pool.connect();
     let open = false,
@@ -108,6 +110,10 @@ describe.skipIf(!url)("message write ordering on PostgreSQL", () => {
     try {
       await client.query("BEGIN");
       open = true;
+      if (lockPair)
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          CONTACT_PAIR_LOCK_NAMESPACE + `${low}:${high}`,
+        ]);
       await client.query("SELECT id FROM conversations WHERE id = $1 FOR UPDATE", [conversationId]);
       pending = settle(task());
       await vi.waitFor(
@@ -344,8 +350,9 @@ describe.skipIf(!url)("message write ordering on PostgreSQL", () => {
             "UPDATE friendships SET status = 'BLOCKED' WHERE user_low = $1 AND user_high = $2",
             [low, high],
           ),
+        true,
       );
-      expect(result.error).toMatchObject({ code: "USER_BLOCKED" });
+      expect(result.error).toMatchObject({ code: "CONTACT_UNAVAILABLE" });
     } finally {
       await pool.query(
         "UPDATE friendships SET status = 'ACCEPTED' WHERE user_low = $1 AND user_high = $2",

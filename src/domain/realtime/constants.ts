@@ -25,6 +25,7 @@ export const SUBSCRIBE_EVENTS = {
 
 // Socket.io emit names (server → client).
 export const REALTIME_EVENTS = {
+  RELATIONSHIP_UPDATED: "friend:relationship:updated",
   READY: "ready",
   ERROR: "error",
   TYPING: "typing",
@@ -93,3 +94,5 @@ export interface CallDisconnectHandler {
   handleUserDisconnect(userId: string): Promise<void>;
   handleUserReconnect(userId: string): Promise<void>;
 }
+
+export const TYPING_POLICY_INTERVAL_MS = 1000;
