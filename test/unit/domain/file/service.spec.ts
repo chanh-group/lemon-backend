@@ -101,36 +101,43 @@ describe("FileService", () => {
     expect(putObjectMock).not.toHaveBeenCalled();
   });
 
-  it("serves only the currently attached group avatar to active participants", async () => {
+  it("presigns only the currently attached group avatar for active participants", async () => {
     vi.stubEnv("API_PUBLIC_URL", "https://api.example.com");
     const groupId = "0193a2b1-0000-7000-8000-000000000010";
     const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
     const objectKey = `group-avatars/${groupId}/${fileName}`;
 
     getAccessibleGroupAvatarUrlMock.mockResolvedValueOnce(null);
-    await expect(service.getGroupAvatar("user-1", groupId, fileName)).rejects.toMatchObject({
-      code: "NOT_PARTICIPANT",
-    });
+    await expect(
+      service.getGroupAvatarDownloadUrl("user-1", groupId, fileName),
+    ).rejects.toMatchObject({ code: "NOT_PARTICIPANT" });
 
     getAccessibleGroupAvatarUrlMock.mockResolvedValueOnce({ avatarUrl: null });
-    await expect(service.getGroupAvatar("user-1", groupId, fileName)).rejects.toMatchObject({
-      code: "CONVERSATION_NOT_FOUND",
-    });
+    await expect(
+      service.getGroupAvatarDownloadUrl("user-1", groupId, fileName),
+    ).rejects.toMatchObject({ code: "CONVERSATION_NOT_FOUND" });
 
     const newerFileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6c.png";
     getAccessibleGroupAvatarUrlMock.mockResolvedValueOnce({
       avatarUrl: groupAvatarUrlForObjectKey(groupId, `group-avatars/${groupId}/${newerFileName}`),
     });
-    await expect(service.getGroupAvatar("user-1", groupId, fileName)).rejects.toMatchObject({
-      code: "CONVERSATION_NOT_FOUND",
-    });
+    await expect(
+      service.getGroupAvatarDownloadUrl("user-1", groupId, fileName),
+    ).rejects.toMatchObject({ code: "CONVERSATION_NOT_FOUND" });
 
     getAccessibleGroupAvatarUrlMock.mockResolvedValueOnce({
       avatarUrl: groupAvatarUrlForObjectKey(groupId, objectKey),
     });
-    const result = await service.getGroupAvatar("user-1", groupId, fileName);
-    expect(result.contentType).toBe("image/png");
-    expect(getObjectMock).toHaveBeenCalledWith(objectKey);
+    const result = await service.getGroupAvatarDownloadUrl("user-1", groupId, fileName);
+    expect(result).toBe("https://s3.example/avatar");
+    expect(headObjectMock).toHaveBeenCalledWith(objectKey);
+    expect(presignGetMock).toHaveBeenCalledWith({
+      objectKey,
+      fileName,
+      disposition: "inline",
+      mimeType: "image/png",
+    });
+    expect(getObjectMock).not.toHaveBeenCalled();
     expect(isParticipantMock).not.toHaveBeenCalled();
     expect(getGroupAvatarUrlMock).not.toHaveBeenCalled();
   });
