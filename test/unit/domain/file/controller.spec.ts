@@ -1,3 +1,4 @@
+import { IS_PUBLIC_KEY } from "../../../../src/utils/decorators.js";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { Request, Response } from "express";
@@ -75,6 +76,36 @@ describe("FileController", () => {
       "https://api.example.com/avatar",
     );
     expect(redirect).toHaveBeenCalledWith(302, downloadUrl);
+  });
+
+  it("returns same-origin avatar bytes with safe headers and no redirect", async () => {
+    const userId = "0193a2b1-0000-7000-8000-000000000001";
+    const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
+    const avatarUrl = `/api/files/avatars/${userId}/${fileName}`;
+    const object = { body: new Uint8Array([1, 2, 3]), contentLength: 3, contentType: "image/png" };
+    const getAvatarContent = vi.fn().mockResolvedValue(object),
+      findSummaryById = vi.fn().mockResolvedValue({ avatarUrl });
+    const setHeader = vi.fn(),
+      end = vi.fn();
+    const c = new FileController(
+      { getAvatarContent } as unknown as FileService,
+      new MemoryRateLimiter(),
+      { findSummaryById } as unknown as UserService,
+      {} as ConversationService,
+    );
+    await c.getAvatarContent(userId, fileName, { setHeader, end } as unknown as Response);
+    expect(getAvatarContent).toHaveBeenCalledWith(userId, fileName, avatarUrl);
+    expect(setHeader).toHaveBeenCalledWith("Content-Type", "image/png");
+    expect(setHeader).toHaveBeenCalledWith("Content-Length", 3);
+    expect(setHeader).toHaveBeenCalledWith("X-Content-Type-Options", "nosniff");
+    expect(end).toHaveBeenCalledWith(Buffer.from([1, 2, 3]));
+    expect(
+      Reflect.getMetadata(
+        IS_PUBLIC_KEY,
+        Object.getOwnPropertyDescriptor(FileController.prototype, "getAvatarContent")
+          ?.value as object,
+      ),
+    ).toBe(true);
   });
 
   it("uploads and attaches a group photo before returning updated metadata", async () => {
@@ -278,9 +309,13 @@ describe("FileController", () => {
   describe("HTTP request path", () => {
     let app: INestApplication<App>;
     let httpPresign: ReturnType<typeof vi.fn>;
+    let httpAvatarContent: ReturnType<typeof vi.fn>;
+    let httpAvatarSummary: ReturnType<typeof vi.fn>;
 
     beforeAll(async () => {
       httpPresign = vi.fn();
+      httpAvatarContent = vi.fn();
+      httpAvatarSummary = vi.fn();
 
       const moduleRef = await Test.createTestingModule({
         controllers: [FileController],
@@ -289,10 +324,11 @@ describe("FileController", () => {
             provide: FileService,
             useValue: {
               presign: httpPresign,
+              getAvatarContent: httpAvatarContent,
               getAvatarDownloadUrl: vi.fn(),
             } as unknown as FileService,
           },
-          { provide: UserService, useValue: { findSummaryById: vi.fn() } },
+          { provide: UserService, useValue: { findSummaryById: httpAvatarSummary } },
           { provide: ConversationService, useValue: { updateGroupAvatar: vi.fn() } },
           { provide: RATE_LIMITER, useValue: new MemoryRateLimiter() },
         ],
@@ -313,6 +349,34 @@ describe("FileController", () => {
 
     beforeEach(() => {
       vi.clearAllMocks();
+    });
+
+    it("serves avatar content without redirecting to storage", async () => {
+      const userId = "0193a2b1-0000-7000-8000-000000000001";
+      const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
+      const avatarUrl = `/files/avatars/${userId}/${fileName}`;
+      httpAvatarSummary.mockResolvedValue({ avatarUrl });
+      httpAvatarContent.mockResolvedValue({
+        body: new Uint8Array([1, 2, 3]),
+        contentType: "image/png",
+        contentLength: 3,
+      });
+      const response = await request(app.getHttpServer()).get(`${avatarUrl}/content`).expect(200);
+      expect(response.headers["content-type"]).toBe("image/png");
+      expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.headers["content-length"]).toBe("3");
+      expect(response.headers["x-content-type-options"]).toBe("nosniff");
+      expect(response.headers["location"]).toBeUndefined();
+      expect(response.body).toEqual(Buffer.from([1, 2, 3]));
+      expect(httpAvatarContent).toHaveBeenCalledWith(userId, fileName, avatarUrl);
+    });
+
+    it("validates the avatar owner UUID before reaching storage", async () => {
+      await request(app.getHttpServer())
+        .get("/files/avatars/not-a-uuid/image.png/content")
+        .expect(400);
+      expect(httpAvatarContent).not.toHaveBeenCalled();
+      expect(httpAvatarSummary).not.toHaveBeenCalled();
     });
 
     it("keeps the OK message for presign even with accept-language: en", async () => {
