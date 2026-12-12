@@ -105,11 +105,8 @@ export class FileController {
     @Res() response: Response,
   ) {
     const userId = getAuthUser(req).id;
-    const object = await this.fileService.getGroupAvatar(userId, groupId, fileName);
-    response.setHeader("Content-Type", object.contentType);
-    response.setHeader("Content-Length", object.contentLength);
-    response.setHeader("Cache-Control", "private, no-store");
-    return response.end(Buffer.from(object.body));
+    const url = await this.fileService.getGroupAvatarDownloadUrl(userId, groupId, fileName);
+    return response.redirect(HttpStatus.FOUND, url);
   }
 
   @Post("group-avatars/:groupId/upload")
