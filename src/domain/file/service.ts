@@ -207,11 +207,11 @@ export class FileService {
     return { objectKey, object };
   }
 
-  async getGroupAvatar(
+  async getGroupAvatarDownloadUrl(
     userId: string,
     groupId: string,
     fileName: string,
-  ): Promise<{ body: Uint8Array; contentType: string; contentLength: number }> {
+  ): Promise<string> {
     if (!isAvatarFileName(fileName) || !this.conversations) {
       throw new BusinessError("CONVERSATION_NOT_FOUND");
     }
@@ -223,11 +223,17 @@ export class FileService {
     if (objectKey !== `group-avatars/${groupId}/${fileName}`) {
       throw new BusinessError("CONVERSATION_NOT_FOUND");
     }
-    const object = await this.storage.getObject(objectKey);
+    const object = await this.storage.headObject(objectKey);
     if (!object) throw new BusinessError("CONVERSATION_NOT_FOUND");
     validateUpload("USER_AVATAR", object.contentLength, object.contentType);
     if (object.contentLength < 1) throw new BusinessError("FILE_TYPE_NOT_ALLOWED");
-    return object;
+    const { downloadUrl } = await this.storage.presignGet({
+      objectKey,
+      fileName,
+      disposition: "inline",
+      mimeType: object.contentType,
+    });
+    return downloadUrl;
   }
 
   async uploadGroupAvatar(

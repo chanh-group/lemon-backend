@@ -235,34 +235,25 @@ describe("FileController", () => {
     expect(deleteGroupAvatarObject).not.toHaveBeenCalled();
   });
 
-  it("serves private group avatar bytes with auth check and no-store headers", async () => {
+  it("redirects private group avatar requests to signed storage URLs after auth", async () => {
     const groupId = "0193a2b1-0000-7000-8000-000000000010";
     const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
-    const avatarData = {
-      body: new Uint8Array([1, 2, 3]),
-      contentType: "image/png",
-      contentLength: 3,
-    };
-    const getGroupAvatar = vi.fn().mockResolvedValue(avatarData);
-    const setHeader = vi.fn();
-    const end = vi.fn();
+    const downloadUrl = "https://s3.example/signed-group-avatar";
+    const getGroupAvatarDownloadUrl = vi.fn().mockResolvedValue(downloadUrl);
+    const redirect = vi.fn();
     const c = new FileController(
-      { getGroupAvatar } as unknown as FileService,
+      { getGroupAvatarDownloadUrl } as unknown as FileService,
       new MemoryRateLimiter(),
       { findSummaryById: vi.fn() } as unknown as UserService,
       { updateGroupAvatar: vi.fn() } as unknown as ConversationService,
     );
 
     await c.getGroupAvatar({ user: { id: "user-1" } }, groupId, fileName, {
-      setHeader,
-      end,
+      redirect,
     } as unknown as Response);
 
-    expect(getGroupAvatar).toHaveBeenCalledWith("user-1", groupId, fileName);
-    expect(setHeader).toHaveBeenCalledWith("Content-Type", "image/png");
-    expect(setHeader).toHaveBeenCalledWith("Content-Length", 3);
-    expect(setHeader).toHaveBeenCalledWith("Cache-Control", "private, no-store");
-    expect(end).toHaveBeenCalledWith(Buffer.from(avatarData.body));
+    expect(getGroupAvatarDownloadUrl).toHaveBeenCalledWith("user-1", groupId, fileName);
+    expect(redirect).toHaveBeenCalledWith(302, downloadUrl);
   });
 
   it("handles uploadFile fallback endpoint", async () => {
