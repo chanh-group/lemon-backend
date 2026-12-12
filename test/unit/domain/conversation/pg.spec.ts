@@ -93,7 +93,14 @@ function makeUpdateChain() {
   const txSelect = makeSelectChain();
   const forMock = vi.fn(() => ({ limit: txSelect.limitMock }));
   txSelect.whereMock.mockReturnValue({ limit: txSelect.limitMock, for: forMock });
-  const whereMock = vi.fn<(condition: SQL) => Promise<unknown>>().mockResolvedValue([]);
+  const whereMock = vi.fn<(condition: SQL) => { returning: () => Promise<unknown[]> }>(() => ({
+    returning: vi.fn().mockResolvedValue([
+      {
+        lastReadMessageId: "0193a2b1-0000-7000-8000-000000000099",
+        readAt: new Date("2026-10-19T02:00:00Z"),
+      },
+    ]),
+  }));
   const setMock = vi.fn<(values: unknown) => unknown>(() => ({ where: whereMock }));
   const updateMock = vi.fn<(table: unknown) => unknown>(() => ({ set: setMock }));
   txSelect.limitMock
@@ -176,7 +183,18 @@ function makeTxDb() {
   }));
   const insertMock = vi.fn<(table: unknown) => unknown>(() => ({ values: valuesMock }));
 
-  const updateWhereMock = vi.fn<(condition: SQL) => Promise<unknown>>().mockResolvedValue([]);
+  const updateWhereMock = vi.fn<
+    (condition: SQL) => Promise<unknown> & { returning: () => Promise<unknown[]> }
+  >(() =>
+    Object.assign(Promise.resolve([]), {
+      returning: async () => [
+        {
+          lastReadMessageId: "0193a2b1-0000-7000-8000-0000000000a2",
+          readAt: new Date("2026-10-19T03:00:00Z"),
+        },
+      ],
+    }),
+  );
   const setMock = vi.fn<(values: unknown) => unknown>(() => ({ where: updateWhereMock }));
   const updateMock = vi.fn<(table: unknown) => unknown>(() => ({ set: setMock }));
 
@@ -862,7 +880,7 @@ describe("ConversationPgRepository.updateLastRead", () => {
 
     expect(chain.updateMock).toHaveBeenCalledWith(conversationParticipants);
     const values = chain.setMock.mock.calls[0][0] as { lastReadAt: SQL };
-    expect(render(values.lastReadAt).sql).toBe("now()");
+    expect(render(values.lastReadAt).sql).toBe("clock_timestamp()");
     const where = render(chain.whereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"conversation_participants"."conversation_id" =');
     expect(where.sql).toContain('"conversation_participants"."user_id" =');
@@ -2446,7 +2464,9 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
       .mockResolvedValueOnce([{ id: msgId, createdAt: t2 }]);
     const repo = new ConversationPgRepository(db);
 
-    await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toBeUndefined();
+    await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toMatchObject({
+      lastReadMessageId: lastReadId,
+    });
     expect(updateMock).not.toHaveBeenCalled();
   });
 
@@ -2528,7 +2548,9 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
       .mockResolvedValueOnce([{ id: "0193a2b1-0000-7000-8000-000000000041", createdAt: t1 }]);
     const repo = new ConversationPgRepository(db);
 
-    await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toBeUndefined();
+    await expect(repo.updateLastRead(convRow.id, userAId, msgId)).resolves.toMatchObject({
+      lastReadMessageId: lastReadId,
+    });
     expect(updateMock).not.toHaveBeenCalled();
   });
 
@@ -2578,7 +2600,7 @@ describe("ConversationPgRepository.updateLastRead guards", () => {
       lastReadAt: expect.anything(),
     });
     const values = setMock.mock.calls[0][0] as { lastReadAt: SQL };
-    expect(render(values.lastReadAt).sql).toBe("now()");
+    expect(render(values.lastReadAt).sql).toBe("clock_timestamp()");
     const where = render(updateWhereMock.mock.calls[0][0]);
     expect(where.sql).toContain('"conversation_participants"."left_at" is null');
     expect(where.params).toEqual([convRow.id, userAId]);

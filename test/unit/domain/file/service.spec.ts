@@ -1,3 +1,4 @@
+import { USER_AVATAR_MAX_BYTES } from "../../../../src/utils/cache/constants.js";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { FileService } from "../../../../src/domain/file/service.js";
 import type { StorageService } from "../../../../src/utils/storage/store.js";
@@ -206,6 +207,78 @@ describe("FileService", () => {
         mimeType: "image/png",
       }),
     );
+  });
+
+  describe("public avatar content", () => {
+    const userId = "0193a2b1-0000-7000-8000-000000000001";
+    const fileName = "0193a2b1-7c4d-7e8f-9a0b-1c2d3e4f5a6b.png";
+    const objectKey = `avatars/${userId}/${fileName}`;
+    const current = `/api/files/avatars/${userId}/${fileName}`;
+
+    it("reads current avatar bytes without creating a signed redirect", async () => {
+      const object = await service.getAvatarContent(userId, fileName, current);
+      expect(object.body).toEqual(new Uint8Array([1, 2, 3]));
+      expect(headObjectMock).toHaveBeenCalledWith(objectKey);
+      expect(getObjectMock).toHaveBeenCalledWith(objectKey);
+      expect(presignGetMock).not.toHaveBeenCalled();
+    });
+    it.each([undefined, "/api/files/avatars/other/old.png"])(
+      "rejects stale avatar pointers (%s) before reading storage",
+      async (avatarUrl) => {
+        await expect(service.getAvatarContent(userId, fileName, avatarUrl)).rejects.toMatchObject({
+          code: "USER_NOT_FOUND",
+        });
+        expect(headObjectMock).not.toHaveBeenCalled();
+        expect(getObjectMock).not.toHaveBeenCalled();
+      },
+    );
+    it("rejects invalid paths before reading storage", async () => {
+      await expect(
+        service.getAvatarContent(userId, "../secret.png", current),
+      ).rejects.toMatchObject({ code: "USER_NOT_FOUND" });
+      expect(headObjectMock).not.toHaveBeenCalled();
+    });
+    it("checks object size before downloading bytes", async () => {
+      headObjectMock.mockResolvedValue({
+        contentLength: USER_AVATAR_MAX_BYTES + 1,
+        contentType: "image/png",
+      });
+      await expect(service.getAvatarContent(userId, fileName, current)).rejects.toMatchObject({
+        code: "FILE_TOO_LARGE",
+      });
+      expect(getObjectMock).not.toHaveBeenCalled();
+    });
+    it.each(["image/svg+xml", "text/html"])(
+      "rejects unsupported metadata %s before downloading",
+      async (contentType) => {
+        headObjectMock.mockResolvedValue({ contentLength: 3, contentType });
+        await expect(service.getAvatarContent(userId, fileName, current)).rejects.toMatchObject({
+          code: "FILE_TYPE_NOT_ALLOWED",
+        });
+        expect(getObjectMock).not.toHaveBeenCalled();
+      },
+    );
+    it("reports a missing object as unavailable", async () => {
+      getObjectMock.mockResolvedValue(null);
+      await expect(service.getAvatarContent(userId, fileName, current)).rejects.toMatchObject({
+        code: "USER_NOT_FOUND",
+      });
+    });
+    it("checks downloaded bytes again if object metadata changed", async () => {
+      getObjectMock.mockResolvedValue({
+        body: new Uint8Array(),
+        contentLength: 0,
+        contentType: "image/png",
+      });
+      await expect(service.getAvatarContent(userId, fileName, current)).rejects.toMatchObject({
+        code: "FILE_TYPE_NOT_ALLOWED",
+      });
+    });
+    it("preserves storage failures rather than reporting a missing user", async () => {
+      const failure = new StorageError("Storage unavailable", new Error("down"));
+      getObjectMock.mockRejectedValue(failure);
+      await expect(service.getAvatarContent(userId, fileName, current)).rejects.toBe(failure);
+    });
   });
 
   it("rejects avatar paths outside the generated filename format", async () => {

@@ -15,7 +15,7 @@ import {
 import { Lang } from "../../utils/decorators.js";
 import { BusinessError } from "../../utils/errors/business.js";
 import { t } from "../../utils/i18n/index.js";
-import { created, messageOnly, ok } from "../../utils/response.js";
+import { created, ok, withMessage } from "../../utils/response.js";
 import { getAuthUser, type AuthUser } from "../shared.js";
 import { parseCursorPage } from "../shared.js";
 import { ConversationService } from "./service.js";
@@ -152,7 +152,7 @@ export class ConversationController {
     @Lang() lang: string,
   ) {
     const { id: userId }: AuthUser = getAuthUser(req);
-    await this.service.markAsRead(id, userId, dto.lastReadMessageId);
-    return messageOnly(t("MESSAGES_READ", lang));
+    const confirmed = await this.service.markAsRead(id, userId, dto.lastReadMessageId);
+    return withMessage(confirmed, t("MESSAGES_READ", lang));
   }
 }
