@@ -1,3 +1,4 @@
+import type { ConfirmedRead } from "../../../../src/domain/conversation/repository.js";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { Request, Response } from "express";
@@ -20,7 +21,7 @@ describe("ConversationController", () => {
   >;
   let getByIdMock: Mock<(conversationId: string, userId: string) => Promise<ConversationResponse>>;
   let markAsReadMock: Mock<
-    (conversationId: string, userId: string, lastReadMessageId: string) => Promise<void>
+    (conversationId: string, userId: string, lastReadMessageId: string) => Promise<ConfirmedRead>
   >;
 
   const mockUserId = "0193a2b1-0000-7000-8000-000000000001";
@@ -63,8 +64,17 @@ describe("ConversationController", () => {
       .mockResolvedValue(mockConversation);
 
     markAsReadMock = vi
-      .fn<(conversationId: string, userId: string, lastReadMessageId: string) => Promise<void>>()
-      .mockResolvedValue(undefined);
+      .fn<
+        (
+          conversationId: string,
+          userId: string,
+          lastReadMessageId: string,
+        ) => Promise<ConfirmedRead>
+      >()
+      .mockResolvedValue({
+        lastReadMessageId: "0193a2b1-0000-7000-8000-000000000099",
+        readAt: new Date("2026-01-01"),
+      });
 
     const mockService = {
       getOrCreateDirect: getOrCreateDirectMock,
@@ -157,7 +167,7 @@ describe("ConversationController", () => {
   describe("markRead", () => {
     const lastReadMessageId = "0193a2b1-0000-7000-8000-000000000099";
 
-    it("POST /conversations/:id/read - returns the vi message-only envelope", async () => {
+    it("POST /conversations/:id/read - returns the persisted read cursor with the vi confirmation", async () => {
       const res = await controller.markRead(
         { user: { id: mockUserId } },
         mockConvId,
@@ -169,6 +179,7 @@ describe("ConversationController", () => {
       expect(res).toEqual({
         success: true,
         message: "Đã đánh dấu đã đọc",
+        data: { lastReadMessageId, readAt: new Date("2026-01-01") },
       });
     });
 
@@ -183,6 +194,7 @@ describe("ConversationController", () => {
       expect(res).toEqual({
         success: true,
         message: "Messages marked as read",
+        data: { lastReadMessageId, readAt: new Date("2026-01-01") },
       });
     });
   });

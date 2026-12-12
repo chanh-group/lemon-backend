@@ -22,6 +22,7 @@ import {
 } from "../message/constants.js";
 import { users } from "../user/schema.js";
 import type {
+  ConfirmedRead,
   ConversationRepository,
   ConversationWithPartner,
   CreatedGroupResult,
@@ -1431,11 +1432,16 @@ export class ConversationPgRepository implements ConversationRepository {
     return getActiveConversationIdsInDb(this.db, userId);
   }
 
-  async updateLastRead(conversationId: string, userId: string, messageId: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  async updateLastRead(
+    conversationId: string,
+    userId: string,
+    messageId: string,
+  ): Promise<ConfirmedRead> {
+    return this.db.transaction(async (tx) => {
       const [participant] = await tx
         .select({
           lastReadMessageId: conversationParticipants.lastReadMessageId,
+          readAt: conversationParticipants.lastReadAt,
           lastReadMessageCreatedAt: sql<
             string | null
           >`${conversationParticipants.lastReadMessageCreatedAt}::text`,
@@ -1540,15 +1546,18 @@ export class ConversationPgRepository implements ConversationRepository {
           (message.createdAt === participant.lastReadMessageCreatedAt &&
             message.id <= participant.lastReadMessageId))
       ) {
-        return;
+        return {
+          lastReadMessageId: participant.lastReadMessageId,
+          readAt: participant.readAt ?? new Date(participant.lastReadMessageCreatedAt),
+        };
       }
 
-      await tx
+      const [confirmed] = await tx
         .update(conversationParticipants)
         .set({
           lastReadMessageId: messageId,
           lastReadMessageCreatedAt: sql`${message.createdAt}::timestamptz`,
-          lastReadAt: sql`now()`,
+          lastReadAt: sql`clock_timestamp()`,
         })
         .where(
           and(
@@ -1556,7 +1565,14 @@ export class ConversationPgRepository implements ConversationRepository {
             eq(conversationParticipants.userId, userId),
             isNull(conversationParticipants.leftAt),
           ),
-        );
+        )
+        .returning({
+          lastReadMessageId: conversationParticipants.lastReadMessageId,
+          readAt: conversationParticipants.lastReadAt,
+        });
+      if (!confirmed?.lastReadMessageId || !confirmed.readAt)
+        throw new BusinessError("NOT_PARTICIPANT");
+      return { lastReadMessageId: confirmed.lastReadMessageId, readAt: confirmed.readAt };
     });
   }
 

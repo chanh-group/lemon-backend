@@ -10,6 +10,7 @@ import { USER_REPOSITORY, type UserRepository } from "../user/repository.js";
 import {
   CONVERSATION_REPOSITORY,
   type ConversationRepository,
+  type ConfirmedRead,
   type ConversationWithPartner,
 } from "./repository.js";
 import { REDIS_CLIENT } from "../../utils/cache/store.js";
@@ -691,7 +692,7 @@ export class ConversationService {
     conversationId: string,
     userId: string,
     lastReadMessageId: string,
-  ): Promise<void> {
+  ): Promise<ConfirmedRead> {
     if (
       !lastReadMessageId ||
       typeof lastReadMessageId !== "string" ||
@@ -711,7 +712,7 @@ export class ConversationService {
     if (!(await this.convRepo.canAccessMessage(conversationId, userId, lastReadMessageId)))
       throw new BusinessError("BAD_REQUEST");
 
-    await this.convRepo.updateLastRead(conversationId, userId, lastReadMessageId);
+    const confirmed = await this.convRepo.updateLastRead(conversationId, userId, lastReadMessageId);
 
     let recipientUserIds: string[] | undefined;
     if (conversation.kind === "DIRECT" && conversation.partner) {
@@ -724,13 +725,14 @@ export class ConversationService {
     } else if (conversation.kind === "GROUP") {
       recipientUserIds = await this.convRepo.getMessageRecipientUserIds(
         conversationId,
-        lastReadMessageId,
+        confirmed.lastReadMessageId,
       );
     }
     this.realtimeService.emitReadUpdated(
       conversationId,
-      { userId, lastReadMessageId, readAt: new Date() },
+      { userId, ...confirmed },
       recipientUserIds,
     );
+    return confirmed;
   }
 }
