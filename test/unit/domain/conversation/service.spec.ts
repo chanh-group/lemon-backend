@@ -84,7 +84,9 @@ describe("ConversationService", () => {
     existsByIdMock = vi.fn();
     findByIdMock = vi.fn();
     canAccessMessageMock = vi.fn().mockResolvedValue(true);
-    updateLastReadMock = vi.fn();
+    updateLastReadMock = vi
+      .fn()
+      .mockResolvedValue({ lastReadMessageId: "msg-123", readAt: new Date("2026-01-01") });
     countUnreadMock = vi.fn();
     countUnreadBatchMock = vi.fn().mockResolvedValue(new Map());
     createGroupMock = vi.fn();
@@ -757,6 +759,18 @@ describe("ConversationService", () => {
         expect.objectContaining({ userId: userA, lastReadMessageId: "msg-123" }),
         [userA, userB],
       );
+    });
+
+    it("emits and returns the persisted cursor when an older read is a no-op", async () => {
+      existsByIdMock.mockResolvedValue(true);
+      findByIdMock.mockResolvedValue({ ...mockConvWithPartner });
+      const confirmed = { lastReadMessageId: "newer-message", readAt: new Date("2026-01-02") };
+      updateLastReadMock.mockResolvedValue(confirmed);
+      await expect(service.markAsRead(convId, userA, "older-message")).resolves.toEqual(confirmed);
+      expect(emitReadUpdatedMock).toHaveBeenCalledWith(convId, { userId: userA, ...confirmed }, [
+        userA,
+        userB,
+      ]);
     });
 
     it("still syncs the reader's own devices when the peer is blocked", async () => {
