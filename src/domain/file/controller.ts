@@ -80,6 +80,22 @@ export class FileController {
     return response.redirect(HttpStatus.FOUND, url);
   }
 
+  @Get("avatars/:userId/:fileName/content")
+  @Public()
+  @Header("Cache-Control", "no-store")
+  async getAvatarContent(
+    @Param("userId", ParseUUIDPipe) userId: string,
+    @Param("fileName") fileName: string,
+    @Res() response: Response,
+  ) {
+    const user = await this.userService.findSummaryById(userId);
+    const object = await this.fileService.getAvatarContent(userId, fileName, user?.avatarUrl);
+    response.setHeader("Content-Type", object.contentType);
+    response.setHeader("Content-Length", object.body.byteLength);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    return response.end(Buffer.from(object.body));
+  }
+
   @Get("group-avatars/:groupId/:fileName")
   @Header("Cache-Control", "private, no-store")
   async getGroupAvatar(

@@ -155,6 +155,39 @@ export class FileService {
     fileName: string,
     currentAvatarUrl?: string | null,
   ): Promise<string> {
+    const { objectKey, object } = await this.resolveAvatarObject(
+      userId,
+      fileName,
+      currentAvatarUrl,
+    );
+    const { downloadUrl } = await this.storage.presignGet({
+      objectKey,
+      fileName,
+      disposition: "inline",
+      mimeType: object.contentType,
+    });
+    return downloadUrl;
+  }
+
+  /** Same-origin bytes for shared UI caches; the stable redirect remains supported. */
+  async getAvatarContent(userId: string, fileName: string, currentAvatarUrl?: string | null) {
+    const { objectKey } = await this.resolveAvatarObject(userId, fileName, currentAvatarUrl);
+    const object = await this.storage.getObject(objectKey);
+    if (!object) throw new BusinessError("USER_NOT_FOUND");
+    validateUpload(
+      "USER_AVATAR",
+      Math.max(object.contentLength, object.body.byteLength),
+      object.contentType,
+    );
+    if (object.body.byteLength < 1) throw new BusinessError("FILE_TYPE_NOT_ALLOWED");
+    return object;
+  }
+
+  private async resolveAvatarObject(
+    userId: string,
+    fileName: string,
+    currentAvatarUrl?: string | null,
+  ) {
     if (!isAvatarFileName(fileName)) throw new BusinessError("USER_NOT_FOUND");
     const objectKey = `avatars/${userId}/${fileName}`;
     if (avatarObjectKeyFromUrl(currentAvatarUrl ?? "", userId) !== objectKey) {
@@ -171,13 +204,7 @@ export class FileService {
     ) {
       throw new BusinessError("FILE_TYPE_NOT_ALLOWED");
     }
-    const { downloadUrl } = await this.storage.presignGet({
-      objectKey,
-      fileName,
-      disposition: "inline",
-      mimeType: object.contentType,
-    });
-    return downloadUrl;
+    return { objectKey, object };
   }
 
   async getGroupAvatar(
