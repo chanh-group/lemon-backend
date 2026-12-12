@@ -1,3 +1,8 @@
+export interface ConfirmedRead {
+  lastReadMessageId: string;
+  readAt: Date;
+}
+
 export interface ConversationWithPartner {
   id: string;
   kind: "DIRECT" | "GROUP";
@@ -115,7 +120,7 @@ export interface ConversationRepository {
   canAccessMessage(conversationId: string, userId: string, messageId: string): Promise<boolean>;
   getMessageRecipientUserIds(conversationId: string, messageId: string): Promise<string[]>;
   getParticipantUserIds(conversationId: string): Promise<string[]>;
-  updateLastRead(conversationId: string, userId: string, messageId: string): Promise<void>;
+  updateLastRead(conversationId: string, userId: string, messageId: string): Promise<ConfirmedRead>;
   countUnread(conversationId: string, userId: string): Promise<number>;
   countUnreadByConversationIds(
     conversationIds: string[],

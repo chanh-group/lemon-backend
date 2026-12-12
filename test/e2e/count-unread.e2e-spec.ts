@@ -197,4 +197,17 @@ describe.skipIf(!databaseUrl)("count unread by conversation ids on PostgreSQL", 
     );
     await expect(repo.countUnreadByConversationIds([], userId)).resolves.toEqual(new Map());
   });
+  it("returns the persisted cursor for backward requests and keeps newer messages unread", async () => {
+    const confirmed = await repo.updateLastRead(readConversationId, userId, tieAfterMarkerId);
+    expect(confirmed.lastReadMessageId).toBe(tieAfterMarkerId);
+    expect(confirmed.readAt).toBeInstanceOf(Date);
+    const stale = await repo.updateLastRead(readConversationId, userId, tieBeforeMarkerId);
+    expect(stale).toEqual(confirmed);
+    await expect(repo.countUnread(readConversationId, userId)).resolves.toBe(1);
+    const concurrent = await Promise.all([
+      repo.updateLastRead(readConversationId, userId, readMarkerId),
+      repo.updateLastRead(readConversationId, userId, tieBeforeMarkerId),
+    ]);
+    expect(concurrent).toEqual([confirmed, confirmed]);
+  });
 });
