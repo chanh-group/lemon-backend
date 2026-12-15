@@ -1,3 +1,5 @@
 {$CADDY_DOMAIN:localhost} {
+    @livekit path /rtc*
+    reverse_proxy @livekit media-gateway:8080
     reverse_proxy api:3000
 }
